@@ -28,6 +28,11 @@ pub const ASIDE_PREFIX: &str = ".before-restore-";
 /// off part way by it, and puts the old state back ([`recover`]).
 pub const JOURNAL_FILE: &str = ".restore-journal";
 
+/// The file a restore puts in its staging directory once every move it
+/// made is undone, before it cleans up: a [`recover`] that finds it moves
+/// nothing, as what the state directory holds is its own again.
+pub const UNDONE_MARK: &str = ".undone";
+
 /// What [`JOURNAL_FILE`] holds: the staging directory, the directory the
 /// old state goes into (with `--replace`), and the names moved up from
 /// staging into the state directory.
@@ -119,6 +124,10 @@ fn plain_component(name: &str) -> bool {
 /// The journal goes before staging does: a staging directory left by a
 /// cut here is a marked one, which the next restore removes
 /// (`remove_stale_staging` in `spoolframe_server::backup::restore`).
+///
+/// A journal whose restore undid its own moves, and said so in staging
+/// ([`UNDONE_MARK`]) but could not clean up, moves nothing either: what
+/// is left is cleared, as here.
 #[expect(
     clippy::disallowed_methods,
     reason = "blocking by design: called only from this module's blocking functions"
@@ -167,9 +176,12 @@ fn recover(state_dir: &Path) -> Result<(), (PathBuf, io::Error)> {
         },
         None => false,
     };
+    // Every move undone by the restore itself: nothing goes into staging,
+    // whatever is left in it.
+    let undone = fs::symlink_metadata(staging.join(UNDONE_MARK)).is_ok();
     // The backup's files out first: every old name was aside before the
     // first of them moved up.
-    if !aside_gone {
+    if !aside_gone && !undone {
         for name in &journal.up {
             let (here, back) = (state_dir.join(name), staging.join(name));
             if fs::symlink_metadata(&back).is_err() && fs::symlink_metadata(&here).is_ok() {

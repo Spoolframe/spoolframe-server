@@ -1245,7 +1245,7 @@ async fn a_restore_never_moves_the_old_state_through_a_planted_link() {
 /// it was, the backup's files out, and the error says it was undone.
 #[tokio::test]
 async fn a_restore_that_fails_part_way_is_undone() {
-    use spoolframe_server::backup::restore::{RestoreError, restore};
+    use spoolframe_server::backup::restore::{RestoreError, Undo, restore};
     use std::os::unix::fs::PermissionsExt as _;
     // SAFETY: reads only.
     if unsafe { libc::geteuid() } == 0 {
@@ -1279,7 +1279,13 @@ async fn a_restore_that_fails_part_way_is_undone() {
     let result = restore(open(&file), &file, PASSWORD.as_bytes(), &state, true);
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        matches!(result, Err(RestoreError::Failed { undone: true, .. })),
+        matches!(
+            result,
+            Err(RestoreError::Failed {
+                undo: Undo::Done,
+                ..
+            })
+        ),
         "{result:?}"
     );
     let after: Vec<String> = files_under(&state)

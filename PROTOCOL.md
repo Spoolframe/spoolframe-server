@@ -4653,7 +4653,12 @@ can each sign a state from one revision. Verifiers never refuse a rival:
 its revocations and removals count, as above. A device keeps up to two
 **heads**: the newest (highest revision, then the lower BLAKE3 of the
 signed message and the signature's CBOR), and a rival the newest does
-not cover. A state is covered when the other heads revoke each key it
+not cover. The signature is hashed in its canonical form: a security
+key's ECDSA signature with its `s` in the lower half of the P-256 group
+order (`s ≤ n/2`), re-encoded as DER; an Ed25519 signature as it is.
+Two states whose signed messages and canonical signatures are the same
+are one state. Since 0.22.0; a server upgraded from an earlier release
+picks its newest again by this order when it starts. A state is covered when the other heads revoke each key it
 revokes that has not lapsed, add each root it adds, and remove each root
 it removes no later. A sign-in carries every head (`states`, at most 2).
 

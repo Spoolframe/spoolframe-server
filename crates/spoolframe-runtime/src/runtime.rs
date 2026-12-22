@@ -10,6 +10,7 @@
 pub mod reload;
 
 use parking_lot::Mutex;
+use secrecy::{ExposeSecret as _, SecretString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -133,6 +134,9 @@ pub struct RuntimeSettings {
     /// Held for a whole reload (PX-33), detection included: one at a
     /// time.
     reloading: tokio::sync::Mutex<()>,
+    /// Held across each change to which sources are served and who sees
+    /// them ([`RuntimeSettings::changing_sources`]).
+    sources: tokio::sync::Mutex<()>,
 }
 
 /// The libraries as clients see them: each with its Spoolframe name, an id
@@ -255,6 +259,26 @@ fn insecure_over_https(layers: &Layers) -> bool {
     })
 }
 
+/// Refused with [`ChangeError::Conflict`] if any of `keys` is not now, in
+/// `now`, what it was in `base`: an edit worked out from `base` would
+/// write over another one made since.
+fn unchanged_since(
+    base: &Layers,
+    now: &Layers,
+    keys: &[(&str, Option<Value>)],
+) -> Result<(), ChangeError> {
+    let (was, now) = (base.merged(), now.merged());
+    match keys
+        .iter()
+        .find(|(key, _)| tree::get(&now, key) != tree::get(&was, key))
+    {
+        Some((key, _)) => Err(ChangeError::Conflict {
+            key: (*key).to_owned(),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl RuntimeSettings {
     pub fn new(layers: Layers, state_dir: &Path, live: Live, mode: RestartMode) -> Self {
         Self {
@@ -267,7 +291,17 @@ impl RuntimeSettings {
             mode,
             restart: tokio::sync::Notify::new(),
             reloading: tokio::sync::Mutex::new(()),
+            sources: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Hold while a source is added or removed, its sharing changed, or a
+    /// pair's grant of one: from the sharing read before it to the undo
+    /// after a failure, so these changes are made one at a time. A second
+    /// add of a source finds it served and is refused before it writes
+    /// anything.
+    pub(crate) async fn changing_sources(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sources.lock().await
     }
 
     /// The secrets it keeps are `secrets`: the running server's, opened
@@ -458,7 +492,19 @@ impl RuntimeSettings {
         let _writing = self.writing.lock().await;
         let layers = self.layers();
         let changed = change(&layers)?;
-        if insecure_over_https(&changed) && !insecure_over_https(&layers) {
+        self.save_held(&layers, changed, key, by).await
+    }
+
+    /// Save `changed`, made from `layers`, and apply it: the writing lock
+    /// held by the caller.
+    async fn save_held(
+        &self,
+        layers: &Layers,
+        changed: Layers,
+        key: &str,
+        by: &str,
+    ) -> Result<(), ChangeError> {
+        if insecure_over_https(&changed) && !insecure_over_https(layers) {
             return Err(SettingError::Invalid(ConfigError::Invalid {
                 key: "admin.insecure_cookies",
                 message: "insecure cookies cannot be on while admin.public_url is https: \
@@ -517,20 +563,40 @@ impl RuntimeSettings {
         value: Option<&str>,
         by: &str,
     ) -> Result<SettingEntry, ChangeError> {
-        self.set_server_token(FIRST_PLEX_SERVER, value, by).await?;
+        self.set_server_token(FIRST_PLEX_SERVER, None, value, by)
+            .await?;
         Ok(self.entry_for(key).await.expect("a known setting"))
     }
 
     /// Keep `value` as Plex server `server`'s token, or forget it, and
-    /// make the catalog use it.
+    /// make the catalog use it. With `at`, only while `server` is the
+    /// server at that URL: refused with [`ChangeError::Conflict`] once
+    /// another has its id, checked under the writing lock with the write.
     pub(crate) async fn set_server_token(
         &self,
         server: &str,
+        at: Option<&str>,
         value: Option<&str>,
         by: &str,
     ) -> Result<(), ChangeError> {
         let _writing = self.writing.lock().await;
         let layers = self.layers();
+        if let Some(at) = at {
+            let there = layers
+                .config()
+                .map_err(SettingError::Invalid)?
+                .plex
+                .is_some_and(|plex| {
+                    plex.all_servers()
+                        .iter()
+                        .any(|s| s.id == server && crate::plex_accounts::same_url(&s.url, at))
+                });
+            if !there {
+                return Err(ChangeError::Conflict {
+                    key: "plex.servers".into(),
+                });
+            }
+        }
         layers.server_token_changeable(server)?;
         let secret = plex_token_secret(server);
         match value {
@@ -553,23 +619,11 @@ impl RuntimeSettings {
     }
 
     /// Set (or, with `None`, unset) several keys in one change, checked
-    /// together: what one admin action changes at once (P3-11).
-    pub(crate) async fn change_keys(
-        &self,
-        what: &str,
-        by: &str,
-        keys: Vec<(&str, Option<Value>)>,
-    ) -> Result<(), ChangeError> {
-        self.change(what, by, |layers| Ok(layers.with_changes(keys)?))
-            .await?;
-        tracing::info!(by, what, "settings changed");
-        Ok(())
-    }
-
-    /// [`RuntimeSettings::change_keys`] for an edit worked out from
-    /// `base` (read, then Plex asked, then the new list made): refused
-    /// with [`ChangeError::Conflict`] if a key it sets is no longer what
-    /// `base` had, rather than writing over another edit (M25).
+    /// together: what one admin action changes at once (P3-11). Worked
+    /// out from `base` (read, then Plex asked, then the new list made):
+    /// refused with [`ChangeError::Conflict`] if a key it sets is no
+    /// longer what `base` had, rather than writing over another edit
+    /// (M25).
     pub(crate) async fn change_keys_from(
         &self,
         base: &Layers,
@@ -577,21 +631,117 @@ impl RuntimeSettings {
         by: &str,
         keys: Vec<(&str, Option<Value>)>,
     ) -> Result<(), ChangeError> {
-        let was = base.merged();
         self.change(what, by, |layers| {
-            let now = layers.merged();
-            if let Some((key, _)) = keys
-                .iter()
-                .find(|(key, _)| tree::get(&now, key) != tree::get(&was, key))
-            {
-                return Err(ChangeError::Conflict {
-                    key: (*key).to_owned(),
-                });
-            }
+            unchanged_since(base, layers, &keys)?;
             Ok(layers.with_changes(keys)?)
         })
         .await?;
         tracing::info!(by, what, "settings changed");
+        Ok(())
+    }
+
+    /// Add Plex server `server` by saving `keys`, worked out from `base`,
+    /// with `token`, if given, kept as its token, by `by`.
+    ///
+    /// Refused with [`ChangeError::Conflict`] if a key it sets is no
+    /// longer what `base` had, or a server has the id `server` now. The
+    /// token is written under the writing lock, only once the change is
+    /// known to go ahead, and put back as it was if saving fails.
+    pub(crate) async fn add_plex_server(
+        &self,
+        base: &Layers,
+        server: &str,
+        token: Option<&str>,
+        by: &str,
+        keys: Vec<(&str, Option<Value>)>,
+    ) -> Result<(), ChangeError> {
+        let _writing = self.writing.lock().await;
+        let layers = self.layers();
+        unchanged_since(base, &layers, &keys)?;
+        let taken = layers
+            .config()
+            .map_err(SettingError::Invalid)?
+            .plex
+            .is_some_and(|plex| plex.all_servers().iter().any(|s| s.id == server));
+        if taken {
+            return Err(ChangeError::Conflict {
+                key: "plex.servers".into(),
+            });
+        }
+        let changed = layers.with_changes(keys)?;
+        let secret = plex_token_secret(server);
+        let Some(token) = token else {
+            // A server after the first has the token it is given or none:
+            // one kept under its id from before it was added is no one's
+            // (a crash between that token's write and its list's, say).
+            // The first keeps the one set before it (the wizard's).
+            if server != FIRST_PLEX_SERVER {
+                self.secrets
+                    .remove(&secret)
+                    .await
+                    .map_err(ChangeError::Write)?;
+            }
+            self.save_held(&layers, changed, "plex.servers", by).await?;
+            tracing::info!(by, server, "settings changed");
+            return Ok(());
+        };
+        layers.server_token_changeable(server)?;
+        // Only the first server's token from before is its own to keep.
+        let before = match server {
+            FIRST_PLEX_SERVER => self
+                .secrets
+                .get(&secret)
+                .await
+                .map_err(ChangeError::Write)?
+                .map(SecretString::from),
+            _ => None,
+        };
+        self.secrets
+            .set(&secret, token)
+            .await
+            .map_err(ChangeError::Write)?;
+        let saved = self.save_held(&layers, changed, "plex.servers", by).await;
+        if saved.is_err() {
+            // What was there before, if anything: a token left under an
+            // id no server has is not kept either (review 2026-10-11 L39).
+            let put_back = match &before {
+                Some(old) => self.secrets.set(&secret, old.expose_secret()).await,
+                None => self.secrets.remove(&secret).await.map(|_| ()),
+            };
+            if let Err(e) = put_back {
+                tracing::warn!(server, error = %e, "cannot put back a refused server's token");
+            }
+        }
+        saved?;
+        // Never the token itself.
+        tracing::info!(by, server, "settings changed, with a server's token");
+        Ok(())
+    }
+
+    /// Remove Plex server `server` by saving `keys`, worked out from
+    /// `base`, by `by`, and forget its token: refused with
+    /// [`ChangeError::Conflict`] if a key it sets is no longer what `base`
+    /// had. The token goes under the writing lock, once the list without
+    /// the server is saved, so no add can take the id in between.
+    pub(crate) async fn remove_plex_server(
+        &self,
+        base: &Layers,
+        server: &str,
+        what: &str,
+        by: &str,
+        keys: Vec<(&str, Option<Value>)>,
+    ) -> Result<(), ChangeError> {
+        let _writing = self.writing.lock().await;
+        let layers = self.layers();
+        unchanged_since(base, &layers, &keys)?;
+        let changed = layers.with_changes(keys)?;
+        self.save_held(&layers, changed, what, by).await?;
+        if let Err(e) = self.secrets.remove(&plex_token_secret(server)).await {
+            // Not used: a server added under its id later is given its
+            // own token, or has this one removed first.
+            tracing::warn!(server, error = %e, "cannot forget the removed server's token");
+        }
+        tracing::info!(by, what, server, "settings changed");
         Ok(())
     }
 
@@ -1462,6 +1612,194 @@ pub(crate) mod tests {
         assert_eq!(tree::get(&merged, "plex.token_file"), None);
     }
 
+    /// The settings over a first Plex server at :32400 with Cabin, a
+    /// second, added at :32401 with token `t-one`; and their secrets.
+    async fn with_cabin(file: &str) -> (RuntimeSettings, spoolframe_test_dir::TestDir, Secrets) {
+        let (settings, dir) = settings(Some(file)).await;
+        let cabin = settings
+            .plex_server_add_from(
+                &settings.layers(),
+                "http://127.0.0.1:32401",
+                Some("t-one"),
+                "Cabin",
+                "a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cabin, "cabin");
+        let secrets = Secrets::new(dir.as_ref());
+        (settings, dir, secrets)
+    }
+
+    const PLEX: &str = r#"plex { url = "http://127.0.0.1:32400"; }"#;
+
+    fn conflict<T: std::fmt::Debug>(result: &Result<T, crate::libraries::LibraryError>) -> bool {
+        matches!(
+            result,
+            Err(crate::libraries::LibraryError::Change(
+                ChangeError::Conflict { .. }
+            ))
+        )
+    }
+
+    async fn token(secrets: &Secrets, server: &str) -> Option<String> {
+        secrets.get(&plex_token_secret(server)).await.unwrap()
+    }
+
+    /// A Plex server added from a list that has changed since is refused,
+    /// and writes no token.
+    #[tokio::test]
+    async fn a_plex_server_added_from_a_stale_list_is_refused() {
+        let (settings, _dir) = settings(Some(PLEX)).await;
+        let base = settings.layers();
+        settings
+            .plex_server_add_from(&base, "http://127.0.0.1:32401", Some("t-one"), "Cabin", "a")
+            .await
+            .unwrap();
+        let second = settings
+            .plex_server_add_from(&base, "http://127.0.0.1:32402", Some("t-two"), "Cabin", "b")
+            .await;
+        assert!(conflict(&second), "{second:?}");
+        let secrets = Secrets::new(_dir.as_ref());
+        assert_eq!(token(&secrets, "cabin").await.as_deref(), Some("t-one"));
+        let servers = settings.layers().config().unwrap().plex.unwrap().servers;
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].url, "http://127.0.0.1:32401");
+    }
+
+    /// A server is added only under an id no server has, whatever the
+    /// keys it saves; refused, it writes no token.
+    #[tokio::test]
+    async fn a_plex_server_is_never_added_under_an_id_in_use() {
+        let (settings, _dir, secrets) = with_cabin(PLEX).await;
+        let base = settings.layers();
+        let list = tree::get(&base.merged(), "plex.servers").cloned();
+        let refused = settings
+            .add_plex_server(
+                &base,
+                "cabin",
+                Some("t-two"),
+                "b",
+                vec![("plex.servers", list)],
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ChangeError::Conflict { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(token(&secrets, "cabin").await.as_deref(), Some("t-one"));
+    }
+
+    /// An add whose settings are refused as they are saved takes its
+    /// token back with it.
+    #[tokio::test]
+    async fn a_refused_plex_server_add_keeps_no_token() {
+        let (settings, _dir, secrets) = with_cabin(
+            r#"plex { url = "http://127.0.0.1:32400"; } admin { public_url = "https://tv.example.org"; }"#,
+        )
+        .await;
+        let base = settings.layers();
+        let list = tree::get(&base.merged(), "plex.servers").cloned();
+        let refused = settings
+            .add_plex_server(
+                &base,
+                "den",
+                Some("t-den"),
+                "b",
+                vec![
+                    ("plex.servers", list),
+                    ("admin.insecure_cookies", Some(tree::Value::Bool(true))),
+                ],
+            )
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(token(&secrets, "den").await, None);
+    }
+
+    /// A server added with no token has none, though a token was kept
+    /// under its id from before.
+    #[tokio::test]
+    async fn a_plex_server_added_without_a_token_has_none() {
+        let (settings, dir) = settings(Some(PLEX)).await;
+        let secrets = Secrets::new(dir.as_ref());
+        secrets
+            .set(&plex_token_secret("cabin"), "left")
+            .await
+            .unwrap();
+        settings
+            .plex_server_add_from(
+                &settings.layers(),
+                "http://127.0.0.1:32401",
+                None,
+                "Cabin",
+                "a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(token(&secrets, "cabin").await, None);
+    }
+
+    /// A token is kept for the server it was got for: once another server
+    /// has the id, it is refused and the token there stays.
+    #[tokio::test]
+    async fn a_token_is_kept_only_for_the_server_at_its_url() {
+        let (settings, _dir, secrets) = with_cabin(PLEX).await;
+        let elsewhere = settings
+            .plex_server_set_token_at("cabin", "http://127.0.0.1:32409", "t-two", "b")
+            .await;
+        assert!(conflict(&elsewhere), "{elsewhere:?}");
+        assert_eq!(token(&secrets, "cabin").await.as_deref(), Some("t-one"));
+        settings
+            .plex_server_set_token_at("cabin", "http://127.0.0.1:32401/", "t-two", "b")
+            .await
+            .unwrap();
+        assert_eq!(token(&secrets, "cabin").await.as_deref(), Some("t-two"));
+    }
+
+    /// A removed server's token goes with it.
+    #[tokio::test]
+    async fn a_removed_plex_server_s_token_goes_with_it() {
+        let (settings, _dir, secrets) = with_cabin(PLEX).await;
+        settings.plex_server_remove("cabin", "a").await.unwrap();
+        assert_eq!(token(&secrets, "cabin").await, None);
+    }
+
+    /// A path mapping edit worked out from a list that has changed since
+    /// is refused, and the server added meanwhile is kept.
+    #[tokio::test]
+    async fn path_mappings_from_a_stale_server_list_are_refused() {
+        let (settings, _dir) = settings(Some(r#"plex { url = "http://127.0.0.1:32400"; }"#)).await;
+        settings
+            .plex_server_add_from(
+                &settings.layers(),
+                "http://127.0.0.1:32401",
+                None,
+                "Cabin",
+                "a",
+            )
+            .await
+            .unwrap();
+        let cabin = settings.layers();
+        settings
+            .plex_server_add_from(&cabin, "http://127.0.0.1:32402", None, "Den", "a")
+            .await
+            .unwrap();
+        let stale = settings
+            .plex_server_set_paths_from(&cabin, "cabin", Vec::new(), "b")
+            .await;
+        assert!(
+            matches!(
+                stale,
+                Err(crate::libraries::LibraryError::Change(
+                    ChangeError::Conflict { .. }
+                ))
+            ),
+            "{stale:?}"
+        );
+        let servers = settings.layers().config().unwrap().plex.unwrap().servers;
+        assert_eq!(servers.len(), 2, "{servers:?}");
+    }
+
     /// An edit worked out from settings that changed before it was saved
     /// is refused, not written over the other: two admins renaming
     /// libraries at once lost one rename. Review 2026-10-11 M25.
@@ -1470,7 +1808,8 @@ pub(crate) mod tests {
         let (settings, _dir) = settings(None).await;
         let base = settings.layers();
         settings
-            .change_keys(
+            .change_keys_from(
+                &base,
                 "name",
                 "a",
                 vec![("name", Some(tree::Value::String("First".into())))],
@@ -1636,7 +1975,7 @@ pub(crate) mod tests {
         // A change that applies every setting without checking them all:
         // the Plex token, a secret.
         settings
-            .set_server_token(FIRST_PLEX_SERVER, Some("token"), "root")
+            .set_server_token(FIRST_PLEX_SERVER, None, Some("token"), "root")
             .await
             .unwrap();
         let page = logged.page(&Default::default());

@@ -1,7 +1,7 @@
 //! Sharing per source and Plex watch sync per person (P9-12): what the
 //! Libraries, Sharing and Plex servers pages read and change.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use spoolframe_admin_api::{
     LibrariesOverview, PlexServerDirection, SharedPair, SharedPerson, SourceSharing,
@@ -146,9 +146,9 @@ impl AdminApi {
             ));
         }
         let people = self.principals_of(&change.people).await?;
-        self.check_pairs(change.pairs.as_deref())?;
+        self.check_pairs(change.pairs.as_deref()).await?;
         if let Some(pairs) = &change.pairs {
-            self.set_pairs(source, &id, pairs, by).await?;
+            self.set_pairs(&id, pairs, by).await?;
         }
         sharing
             .set(&id, change.everyone, &people, by)
@@ -172,57 +172,60 @@ impl AdminApi {
         Ok(principals)
     }
 
-    /// Pairs named while federation is off: none can be granted, so it is
-    /// refused before anything changes.
-    pub(super) fn check_pairs(&self, pairs: Option<&[String]>) -> super::RpcResult<()> {
-        if pairs.is_some_and(|p| !p.is_empty()) {
-            self.federation()?;
+    /// `pairs`, refused before anything changes: any named while
+    /// federation is off, as none can be granted, and any that is not a
+    /// live pair now.
+    pub(super) async fn check_pairs(&self, pairs: Option<&[String]>) -> super::RpcResult<()> {
+        let Some(pairs) = pairs.filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let federation = self.federation()?;
+        let live: HashSet<String> = federation
+            .peers()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|p| p.live())
+            .map(|p| p.id.into())
+            .collect();
+        if let Some(unknown) = pairs.iter().find(|p| !live.contains(p.as_str())) {
+            return Err(error(
+                error_code::NO_SUCH_PEER,
+                format!("no paired server {unknown}"),
+            ));
         }
         Ok(())
     }
 
-    /// Grant `source` to exactly `pairs` of the live pairs, by `by`; none
-    /// while federation is off.
+    /// Grant source `id` to exactly `pairs` of the live pairs, by `by`;
+    /// none while federation is off. Every pair is checked live, and the
+    /// source served when it is granted to any, before any grant changes;
+    /// the grants change in one store transaction.
     pub(super) async fn set_pairs(
         &self,
-        source: &str,
         id: &LibraryId,
         pairs: &[String],
         by: &str,
     ) -> super::RpcResult<()> {
-        if self.federation.is_some() || !pairs.is_empty() {
-            let federation = self.federation()?;
-            let wanted: BTreeSet<&str> = pairs.iter().map(String::as_str).collect();
-            let granted = self
-                .pairs_by_source()
-                .await?
-                .remove(source)
-                .unwrap_or_default();
-            for pair in &granted {
-                if !wanted.contains(pair.peer.as_str()) {
-                    federation
-                        .unshare(&PeerId::from(pair.peer.clone()), id, by)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-            for peer in wanted {
-                if !granted.iter().any(|p| p.peer == peer) {
-                    federation
-                        .share(&PeerId::from(peer.to_owned()), std::slice::from_ref(id), by)
-                        .await
-                        .map_err(super::federation::share_error)?;
-                }
-            }
+        self.check_pairs(Some(pairs)).await?;
+        if let Some(federation) = self.federation.as_deref() {
+            let wanted: BTreeSet<PeerId> = pairs.iter().cloned().map(PeerId::from).collect();
+            let wanted: Vec<PeerId> = wanted.into_iter().collect();
+            federation
+                .set_shared_with(id, &wanted, by)
+                .await
+                .map_err(super::federation::share_error)?;
         }
         Ok(())
     }
 
     /// Add section `section` of Plex server `server` as a source shared
-    /// as `change` says, by `by`. Its sharing is written before the
-    /// catalog serves it (review: a narrowed add never shows to everyone,
-    /// even for a moment), and put back if the add fails; its pairs are
-    /// granted once it is served.
+    /// as `change` says, by `by`. A source not served yet is shared with
+    /// no pair: any grant of its id in the store is revoked before it is
+    /// served. Its sharing is written before the catalog serves it
+    /// (review: a narrowed add never shows to everyone, even for a
+    /// moment), and put back if the add fails; its pairs are granted once
+    /// it is served.
     pub(super) async fn add_shared(
         &self,
         settings: &std::sync::Arc<super::RuntimeSettings>,
@@ -234,24 +237,42 @@ impl AdminApi {
     ) -> super::RpcResult<String> {
         // Its caller runs it all to its end in a task of its own
         // (`library_add`), the add with it.
-        let add = || settings.library_add(server, section, name, by);
-        let Some(sharing) = self.sharing.as_deref() else {
-            return Ok(add().await?);
-        };
+        let _sources = settings.changing_sources().await;
         let source = crate::libraries::source_id(server, section);
         let id: LibraryId = source
             .parse()
             .map_err(|_| error(error_code::INVALID_INPUT, format!("no source {source}")))?;
+        let sharing = self.sharing.as_deref();
         // Served already: the add refuses it, and its sharing is not ours
         // to touch.
-        if sharing.sources().contains(&id) {
+        if sharing.is_some_and(|s| s.sources().contains(&id)) {
             return Err(error(
                 error_code::INVALID_INPUT,
                 format!("{source} is a library already"),
             ));
         }
         let people = self.principals_of(&change.people).await?;
-        self.check_pairs(change.pairs.as_deref())?;
+        self.check_pairs(change.pairs.as_deref()).await?;
+        // While no libraries are chosen, the first server's sections are
+        // served already, and the add refuses them.
+        let chosen = settings
+            .layers()
+            .config()
+            .map_err(internal)?
+            .libraries
+            .is_some();
+        if chosen || server != crate::config::FIRST_PLEX_SERVER {
+            self.drop_grants(|library| *library == id, by).await?;
+        }
+        let add = || settings.library_add(server, section, name, by);
+        let Some(sharing) = sharing else {
+            add().await?;
+            if let Some(pairs) = change.pairs.as_deref().filter(|p| !p.is_empty()) {
+                self.wait_for_source(&source).await;
+                self.set_pairs(&id, pairs, by).await?;
+            }
+            return Ok(source);
+        };
         let before = sharing
             .rows()
             .await
@@ -268,14 +289,62 @@ impl AdminApi {
             }
             return Err(e.into());
         }
-        if let Some(pairs) = &change.pairs
-            && !pairs.is_empty()
-        {
+        if let Some(pairs) = change.pairs.as_deref().filter(|p| !p.is_empty()) {
             // A pair's sync finds the source once it is served.
             self.wait_for_source(&source).await;
-            self.set_pairs(&source, &id, pairs, by).await?;
+            self.set_pairs(&id, pairs, by).await?;
         }
         Ok(source)
+    }
+
+    /// Revoke every pair's grant of each library `removed` picks, by `by`:
+    /// what removing a source, or a Plex server with its sources, does to
+    /// its pairs, and what adding a source starts from. While federation
+    /// is off, the grants are revoked in the store.
+    pub(super) async fn drop_grants(
+        &self,
+        removed: impl Fn(&LibraryId) -> bool,
+        by: &str,
+    ) -> super::RpcResult<()> {
+        let store = self.auth.store();
+        for peer in store.federation_peers().await.map_err(internal)? {
+            for grant in store.live_grants(&peer.id).await.map_err(internal)? {
+                if !removed(&grant.library) {
+                    continue;
+                }
+                match self.federation.as_deref() {
+                    Some(federation) => {
+                        federation
+                            .unshare(&peer.id, &grant.library, by)
+                            .await
+                            .map_err(internal)?;
+                    }
+                    None => {
+                        store
+                            .revoke_library_grant(&peer.id, &grant.library)
+                            .await
+                            .map_err(internal)?;
+                        tracing::info!(
+                            peer = %peer.id,
+                            library = %grant.library,
+                            by,
+                            "a library is no longer shared with a paired server"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Held while what is served or shared changes
+    /// ([`super::RuntimeSettings::changing_sources`]), on a server that
+    /// changes its settings at run time.
+    pub(super) async fn changing_sources(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match &self.settings {
+            Some(settings) => Some(settings.changing_sources().await),
+            None => None,
+        }
     }
 
     /// Every live pair's id, while federation is on: what a new source is

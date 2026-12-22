@@ -385,6 +385,7 @@ impl Store {
             .await
             .map_err(|source| StoreError::Migrate { path, source })?;
         user_ids::rename_secrets(&pool, state_dir).await?;
+        Self::reselect_newest_identity_states(&pool).await?;
         Ok(Self {
             pool,
             sessions_ended: std::sync::Arc::new(tokio::sync::watch::Sender::new(0)),

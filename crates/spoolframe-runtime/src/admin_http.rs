@@ -294,7 +294,11 @@ fn router(
 ) -> Router {
     let metrics = api.metrics_shared();
     let refusals = api.clone();
-    let rpc = tower::service_fn(move |req: Request| {
+    let rpc = tower::service_fn(move |mut req: Request| {
+        // [`credentials`] has read the session token into the request's
+        // extensions, which are all the methods read: jsonrpsee is given
+        // no header that holds a credential, as it has no use for one.
+        strip_credentials(req.headers_mut());
         // The service is built per HTTP request. A WebSocket upgrade is one
         // request for its socket's whole life, so its service lives as long
         // as the socket: counted open meanwhile (P3-14). A plain POST is a
@@ -666,6 +670,14 @@ async fn peer(
     let caller = proxies.caller(peer.ip(), req.headers());
     req.extensions_mut().insert(Peer(caller));
     next.run(req).await
+}
+
+/// `headers` without those that carry a credential: the session cookie
+/// (and any other, which the RPC service has no use for) and a Bearer
+/// token.
+fn strip_credentials(headers: &mut HeaderMap) {
+    headers.remove(header::AUTHORIZATION);
+    headers.remove(header::COOKIE);
 }
 
 fn token(headers: &HeaderMap) -> Option<String> {

@@ -343,6 +343,22 @@ async fn every_setting_of_the_sensitive_block_needs_a_recent_sign_in() {
     }
 }
 
+/// The whole list of libraries, set or unset through the settings, needs
+/// a recent sign-in, as removing one source or changing its sharing
+/// does.
+#[tokio::test]
+async fn the_libraries_setting_needs_a_recent_sign_in() {
+    let (_addr, root, dir) = served("recent-admin-libraries", FILE).await;
+    age(dir.as_ref(), "root").await;
+    let set = root
+        .setting_set("libraries".into(), json!([]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(set), error_code::RECENT_SIGN_IN_REQUIRED);
+    let unset = root.setting_unset("libraries".into()).await.unwrap_err();
+    assert_eq!(code(unset), error_code::RECENT_SIGN_IN_REQUIRED);
+}
+
 /// Signed in an hour ago, an admin's sensitive calls are refused with
 /// `RECENT_SIGN_IN_REQUIRED`, and none of them happens.
 #[tokio::test]

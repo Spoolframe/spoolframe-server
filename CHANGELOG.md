@@ -19,6 +19,9 @@
   admin resetting the password, disabling the account or removing the
   passkey no longer opens a session. A one-time password that expires
   while its sign-in waits is refused too.
+- Fixed, server: a race in approving a device's sign-in is closed.
+- Fixed, protocol, server and SDK: hardening of how portable identity
+  states signed by a security key are told apart.
 - Fixed, server: a PIN that the server cannot check (a damaged stored
   record) is an internal error, no longer a wrong PIN, so it never
   revokes a device's sessions. A password that cannot be checked is
@@ -31,11 +34,19 @@
   client secret (`SecretString` now, and the config's layers, which
   hold the file's text, print no value), session tokens, sign-in codes or
   request ids.
+- Fixed, server: hardening of the server's logging. jsonrpsee's own
+  lines below INFO are no longer logged, whatever `-v` or
+  `SPOOLFRAME_LOG` asks for; OTLP header values are not printed.
+- Fixed, server: hardening of backups and restore: the cleanup of the
+  backups' directory at start, and a restore that fails part way.
 - Changed, protocol: the `Debug` output of `Request` and `Reply` hides a
   device sign-in's code and request id (`AwaitDeviceSignIn`,
   `LookupDeviceSignIn`, `ApproveDeviceSignIn`, `DenyDeviceSignIn`,
   `DeviceSignInStarted` with its `web_url`, `DeviceSignInOffered`) as
   `<hidden>`. Their serde form is unchanged.
+- Fixed, server: hardening of the media tools' sandbox.
+- Fixed, server: hardening of the Matroska keyframe index reader.
+- Fixed, server: hardening of the keyframe index read.
 - Fixed, server: a step the server runs as root over a state directory
   another user owns (backup, restore, sealing) always returns to the
   owner, and stops the process rather than continue with mixed
@@ -48,6 +59,8 @@
   reused, and its state goes with it.
 - Fixed, server: subtitle timing changes are sent only for items the
   person was allowed to read.
+- Fixed, server: hardening of library sharing and Plex server settings.
+  Setting or unsetting `libraries` asks for a recent sign-in.
 - Fixed, server (experimental `federation`):
   - a store error while a paired server connects is no longer answered
     as "not paired", so that server keeps its copy of the shared

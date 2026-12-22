@@ -14,7 +14,7 @@ use spoolframe_protocol::{
     RedeemInviteWithPasskey, RedeemPortableInvite, SessionId, TrustedProfile,
 };
 
-use super::{SessionError, SessionService, SignedIn, binding_of, internal, traced};
+use super::{SessionError, SessionService, SignedIn, binding_of, internal, not_opened, traced};
 use crate::auth::Approval;
 use crate::context::Stranger;
 use crate::device_sign_in::{self, Outcome, Waiting};
@@ -604,7 +604,7 @@ impl SessionService<'_> {
             let token = auth
                 .open_credential_session(local, &binding_of(stranger), &binding_of_credential)
                 .await
-                .map_err(internal)?;
+                .map_err(not_opened)?;
             tracing::info!(
                 endpoint = %endpoint_id,
                 user = %local,
@@ -626,7 +626,7 @@ impl SessionService<'_> {
                     stranger.client.platform,
                 )
                 .await
-                .map_err(internal)?;
+                .map_err(not_opened)?;
             tracing::info!(
                 endpoint = %endpoint_id,
                 portable = %user.fingerprint(),
@@ -722,7 +722,7 @@ impl SessionService<'_> {
                 // The redemption chose the account's password.
                 .open_session(user, &binding_of(stranger), Some(SignedInWith::Password))
                 .await
-                .map_err(internal)?;
+                .map_err(not_opened)?;
             tracing::info!(
                 endpoint = %endpoint_id,
                 %user,
@@ -801,7 +801,7 @@ impl SessionService<'_> {
             let token = auth
                 .open_session(user, &binding, Some(SignedInWith::Passkey))
                 .await
-                .map_err(internal)?;
+                .map_err(not_opened)?;
             let remembered = auth
                 .remembered(&token, &binding, user, redeem.remember)
                 .await

@@ -54,7 +54,17 @@ impl Store {
     /// first leaves no trust behind. An existing row keeps its auto-login.
     /// Whether the device is trusted after it.
     pub async fn remember_session_device(&self, token_hash: &str) -> Result<bool, StoreError> {
-        let now = self.now();
+        let mut conn = self.pool.acquire().await?;
+        Self::remember_session_device_in(&mut conn, token_hash, self.now()).await
+    }
+
+    /// [`Store::remember_session_device`] on `conn`, which may be inside a
+    /// transaction that also made the session.
+    pub(super) async fn remember_session_device_in(
+        conn: &mut sqlx::SqliteConnection,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
         let made = sqlx::query(
             "INSERT INTO trusted_endpoints \
                (user_id, endpoint_id, created_at, last_used_at, signed_in_with) \
@@ -67,7 +77,7 @@ impl Store {
         )
         .bind(token_hash)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(made.rows_affected() > 0)
     }
@@ -78,13 +88,23 @@ impl Store {
         user: LocalUserId,
         endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<bool, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::device_trusted_in(&mut conn, user, endpoint_id).await
+    }
+
+    /// [`Store::device_trusted`] on `conn`.
+    pub(super) async fn device_trusted_in(
+        conn: &mut sqlx::SqliteConnection,
+        user: LocalUserId,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+    ) -> Result<bool, StoreError> {
         let (trusted,): (bool,) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM trusted_endpoints \
                             WHERE user_id = ?1 AND endpoint_id = ?2)",
         )
         .bind(user)
         .bind(endpoint_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(trusted)
     }

@@ -7,6 +7,29 @@ use spoolframe_types::{Platform, Role};
 use super::users::{LocalUserId, role};
 use super::{Store, StoreError};
 
+/// Why a session was not opened by [`Store::create_session`],
+/// [`Store::create_credential_session`] or
+/// [`Store::create_portable_session`].
+#[derive(Debug, thiserror::Error)]
+pub enum NewSessionError {
+    /// What the sign-in rested on was taken away after it was checked,
+    /// judged in the write that would have made the session: the user was
+    /// disabled, or the portable identity's tie to the account, or its
+    /// grant here, is gone. Nothing was made.
+    #[error(
+        "the account or the portable identity's tie or grant went while the sign-in was checked"
+    )]
+    Withdrawn,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<sqlx::Error> for NewSessionError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Store(e.into())
+    }
+}
+
 /// Why a password session was not opened.
 #[derive(Debug, thiserror::Error)]
 pub enum PasswordSessionError {
@@ -20,6 +43,17 @@ pub enum PasswordSessionError {
     Lapsed,
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// What [`Store::create_approved_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovedSession {
+    /// The session was made. `was_trusted`: the device was trusted for
+    /// the user before it; `remembered`: it is after.
+    Made { was_trusted: bool, remembered: bool },
+    /// The approving session was no longer live, or its user was
+    /// disabled, when the write began: nothing was made.
+    ApproverGone,
 }
 
 /// What a session is bound to.
@@ -168,7 +202,11 @@ pub(super) struct Stamp {
 
 impl Store {
     /// Record a session for `user`, expiring at `expires_at`, signed in
-    /// as `signed_in_with` says (`None`: from a parent of unknown origin).
+    /// as `signed_in_with` says (`None`: from a parent of unknown origin):
+    /// only if `user` is not disabled, checked in the same write
+    /// transaction as the insert. A disable that committed while the
+    /// sign-in was checked ended the sessions there were; this refuses the
+    /// one still to come, which an enable would otherwise bring back.
     pub async fn create_session(
         &self,
         token_hash: &str,
@@ -176,9 +214,12 @@ impl Store {
         binding: &SessionBinding,
         expires_at: i64,
         signed_in_with: Option<SignedInWith>,
-    ) -> Result<(), StoreError> {
-        let now = self.now();
+    ) -> Result<(), NewSessionError> {
         let mut tx = self.begin_write().await?;
+        let now = self.now();
+        if !Self::enabled_in(&mut tx, user).await? {
+            return Err(NewSessionError::Withdrawn);
+        }
         Self::insert_session(
             &mut tx,
             token_hash,
@@ -195,6 +236,71 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Record a device's session for `user` on the say-so of `approver`,
+    /// the token hash of `user`'s session that approved the sign-in, and
+    /// trust the device if `remember`: only if that session is still live
+    /// and `user` not disabled, checked in the same write transaction as
+    /// the insert and the trust: otherwise it makes neither. The new
+    /// session signed in as the approver's did, so what ends that one
+    /// ends this one too.
+    pub async fn create_approved_session(
+        &self,
+        token_hash: &str,
+        approver: &str,
+        user: LocalUserId,
+        binding: &SessionBinding,
+        expires_at: i64,
+        remember: bool,
+    ) -> Result<ApprovedSession, StoreError> {
+        let mut tx = self.begin_write().await?;
+        // After the writer is ours: an approver's session that ran out
+        // while this waited for it is judged at the time it writes.
+        let now = self.now();
+        let approver: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT s.signed_in_with FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.token_hash = ?1 AND s.user_id = ?2 AND s.revoked_at IS NULL \
+               AND s.expires_at > ?3 AND u.disabled_at IS NULL",
+        )
+        .bind(approver)
+        .bind(user)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((signed_in_with,)) = approver else {
+            return Ok(ApprovedSession::ApproverGone);
+        };
+        Self::insert_session(
+            &mut tx,
+            token_hash,
+            user,
+            binding,
+            expires_at,
+            Stamp {
+                now,
+                authenticated_at: now,
+                signed_in_with: SignedInWith::from_column(signed_in_with.as_deref()),
+            },
+            None,
+        )
+        .await?;
+        let was_trusted = match binding {
+            SessionBinding::Endpoint { endpoint_id, .. } => {
+                Self::device_trusted_in(&mut tx, user, endpoint_id).await?
+            }
+            SessionBinding::Api => false,
+        };
+        let remembered = if remember {
+            Self::remember_session_device_in(&mut tx, token_hash, now).await?
+        } else {
+            was_trusted
+        };
+        tx.commit().await?;
+        Ok(ApprovedSession::Made {
+            was_trusted,
+            remembered,
+        })
     }
 
     /// Record a session for `user` signed in with a password, only if
@@ -267,7 +373,10 @@ impl Store {
     /// never renewed past it, and revoked with the credential's key. Its
     /// user did not prove who they are to this server here: it counts as
     /// signed in long ago, so what needs a recent sign-in asks them to
-    /// confirm first, as after a trusted device's resume.
+    /// confirm first, as after a trusted device's resume. Only if `user`
+    /// is not disabled and still tied to the credential's identity,
+    /// checked in the same write transaction as the insert, as
+    /// [`Store::create_session`] checks.
     pub async fn create_credential_session(
         &self,
         token_hash: &str,
@@ -275,9 +384,20 @@ impl Store {
         binding: &SessionBinding,
         expires_at: i64,
         credential: &super::grants::CredentialBinding,
-    ) -> Result<(), StoreError> {
-        let now = self.now();
+    ) -> Result<(), NewSessionError> {
         let mut tx = self.begin_write().await?;
+        let now = self.now();
+        let tied: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM portable_ties t JOIN users u ON u.id = t.local_user_id \
+             WHERE t.portable_user_id = ?1 AND t.local_user_id = ?2 AND u.disabled_at IS NULL",
+        )
+        .bind(credential.user.to_string())
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if tied.is_none() {
+            return Err(NewSessionError::Withdrawn);
+        }
         Self::insert_session(
             &mut tx,
             token_hash,
@@ -294,6 +414,19 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether `user` exists and is not disabled, read in `tx`.
+    async fn enabled_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        user: LocalUserId,
+    ) -> Result<bool, sqlx::Error> {
+        let enabled: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM users WHERE id = ?1 AND disabled_at IS NULL")
+                .bind(user)
+                .fetch_optional(&mut **tx)
+                .await?;
+        Ok(enabled.is_some())
     }
 
     /// [`Store::create_session`] inside `tx`, as `stamp` says.
@@ -1066,6 +1199,93 @@ mod tests {
             .unwrap();
         store.disable_user("alice").await.unwrap();
         assert_eq!(store.api_session("h").await.unwrap(), None);
+    }
+
+    /// A sign-in (an invite's, a sign-on provider's) that found Alice
+    /// enabled, whose session is written only after her disable
+    /// committed: refused, so enabling her again brings no session back.
+    /// Fails if the write did not check her again: the row stayed
+    /// unrevoked, dead only while she was disabled.
+    #[tokio::test]
+    async fn a_session_written_after_its_user_was_disabled_is_refused() {
+        let (store, alice) = store_with_alice("disabled-before-write").await;
+        // The sign-in's own check.
+        let found = store.user_by_id(alice).await.unwrap().unwrap();
+        assert!(found.disabled_at.is_none());
+        store.disable_user("alice").await.unwrap();
+        let refused = store
+            .create_session("h", alice, &endpoint("t"), now() + 60, None)
+            .await;
+        assert!(
+            matches!(refused, Err(NewSessionError::Withdrawn)),
+            "{refused:?}"
+        );
+        store.enable_user("alice").await.unwrap();
+        assert!(
+            store
+                .use_endpoint_session("h", &crate::store::test_helpers::key("t"), 60)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Alice's tied portable identity signs in (P7-06): the sign-in found
+    /// her tied and enabled, then her disable, or the tie's removal,
+    /// committed before its session was written. Refused either way, so
+    /// neither an enable nor a new tie brings that session back.
+    #[tokio::test]
+    async fn a_credential_session_written_after_a_disable_or_an_untie_is_refused() {
+        use crate::store::test_helpers::portable::{device, user};
+        let (store, alice) = store_with_alice("credential-withdrawn").await;
+        let credential = super::super::grants::CredentialBinding {
+            user: user(7),
+            device_key: device(9),
+            expires_at: now() + 86_400,
+        };
+        let write = |hash: &'static str| {
+            let (store, credential) = (&store, &credential);
+            async move {
+                store
+                    .create_credential_session(hash, alice, &endpoint("t"), now() + 60, credential)
+                    .await
+            }
+        };
+        let live = |hash: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .use_endpoint_session(hash, &crate::store::test_helpers::key("t"), 60)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        store.tie(alice, user(7), "test").await.unwrap();
+        write("h0").await.unwrap();
+        assert!(live("h0").await);
+
+        // Disabled after the sign-in found her tied.
+        assert_eq!(store.tied_account(user(7)).await.unwrap(), Some(alice));
+        store.disable_user("alice").await.unwrap();
+        let refused = write("h1").await;
+        assert!(
+            matches!(refused, Err(NewSessionError::Withdrawn)),
+            "{refused:?}"
+        );
+        store.enable_user("alice").await.unwrap();
+        assert!(!live("h1").await);
+
+        // Untied after the sign-in found her tied.
+        assert_eq!(store.tied_account(user(7)).await.unwrap(), Some(alice));
+        assert!(store.untie(alice, user(7)).await.unwrap());
+        let refused = write("h2").await;
+        assert!(
+            matches!(refused, Err(NewSessionError::Withdrawn)),
+            "{refused:?}"
+        );
+        store.tie(alice, user(7), "test").await.unwrap();
+        assert!(!live("h2").await);
     }
 
     fn endpoint(id: &str) -> SessionBinding {

@@ -7719,6 +7719,7 @@ dependencies = [
  "iroh",
  "libc",
  "opentelemetry",
+ "p256",
  "parking_lot 0.13.0",
  "portmapper",
  "reqwest 0.13.5",

@@ -210,6 +210,168 @@ async fn a_confined_ffmpeg_cannot_connect_to_a_unix_socket() {
     );
 }
 
+/// A confined run makes Unix stream and seqpacket sockets only: a stream
+/// socketpair works, a seqpacket socket binds to an abstract name (as
+/// CUDA's does), and a datagram socket or socketpair is refused, so
+/// nothing reaches a socket outside its jail. The run is this test
+/// binary, confined, as [`socket_use`].
+#[tokio::test]
+async fn a_confined_program_has_connected_sockets_only() {
+    let (_tmp, root) = scratch("sockets").await;
+    let job = root.join("job");
+    std::fs::create_dir_all(&job).unwrap();
+    let path = root.join("listener.sock");
+    let listener = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(job.join(SOCKET_USE), path.as_os_str().as_encoded_bytes()).unwrap();
+
+    let mut command = Tool::new(std::env::current_exe().unwrap(), shared())
+        .command(&Jail::new(Limits::PASS).writes(&job))
+        .unwrap();
+    command
+        .args(["--exact", "sandbox::socket_use", "--ignored", "--nocapture"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .expect("the confined run ends")
+        .unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("1 passed"),
+        "the confined run did not run:\n{log}"
+    );
+    assert!(
+        log.contains("stream pair: ok"),
+        "a stream socketpair failed:\n{log}"
+    );
+    assert!(
+        log.contains("seqpacket bind: ok"),
+        "a seqpacket socket failed:\n{log}"
+    );
+    assert!(
+        log.contains("dgram socket: refused"),
+        "a datagram socket was made:\n{log}"
+    );
+    let mut buf = [0; 16];
+    let received = listener.recv(&mut buf);
+    assert!(
+        received
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "a datagram arrived: {received:?}\n{log}"
+    );
+}
+
+/// The file in the run's `HOME` naming the socket [`socket_use`] sends
+/// to.
+const SOCKET_USE: &str = "socket-use";
+
+/// Run confined by [`a_confined_program_has_connected_sockets_only`]: a
+/// stream socketpair, a seqpacket socket bound to an abstract name, then a datagram with sendmsg(2) to the socket
+/// `$HOME/socket-use` names, from a datagram socket and from a datagram
+/// socketpair. It passes whatever happens, having said what did; the
+/// caller checks. Without that file (run some other way) it does nothing.
+#[test]
+#[ignore = "run confined by a_confined_program_has_connected_sockets_only"]
+fn socket_use() {
+    let Some(to) = std::env::var_os("HOME")
+        .and_then(|home| std::fs::read(Path::new(&home).join(SOCKET_USE)).ok())
+    else {
+        println!("no {SOCKET_USE} in HOME: nothing to do");
+        return;
+    };
+
+    // A stream socketpair, as a library may make one: a byte each way.
+    // SAFETY: plain calls on descriptors this test owns.
+    unsafe {
+        let mut pair = [-1; 2];
+        let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        let made = libc::socketpair(libc::AF_UNIX, kind, 0, pair.as_mut_ptr());
+        let mut byte = [0u8; 1];
+        let works = made == 0
+            && libc::write(pair[0], b"x".as_ptr().cast(), 1) == 1
+            && libc::read(pair[1], byte.as_mut_ptr().cast(), 1) == 1
+            && byte == *b"x";
+        println!(
+            "stream pair: {}",
+            if works {
+                "ok".to_owned()
+            } else {
+                std::io::Error::last_os_error().to_string()
+            }
+        );
+    }
+
+    // A seqpacket socket bound to an abstract name, as CUDA binds one.
+    // SAFETY: plain calls on a descriptor this test owns; an all-zero
+    // sockaddr_un is valid.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+        let mut name: libc::sockaddr_un = std::mem::zeroed();
+        name.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let abstract_name = format!("spoolframe-test-{}", std::process::id());
+        // sun_path[0] stays 0: an abstract name.
+        for (at, byte) in name.sun_path[1..].iter_mut().zip(abstract_name.bytes()) {
+            *at = byte as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sa_family_t>() + 1 + abstract_name.len();
+        let bound =
+            fd >= 0 && libc::bind(fd, std::ptr::addr_of!(name).cast(), len as libc::socklen_t) == 0;
+        println!(
+            "seqpacket bind: {}",
+            if bound {
+                "ok".to_owned()
+            } else {
+                std::io::Error::last_os_error().to_string()
+            }
+        );
+    }
+
+    // SAFETY: an all-zero sockaddr_un is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    assert!(to.len() < addr.sun_path.len());
+    for (at, byte) in addr.sun_path.iter_mut().zip(&to) {
+        *at = *byte as libc::c_char;
+    }
+    let mut send = |fd: libc::c_int, how: &str| {
+        let mut data = *b"datagram";
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        // SAFETY: an all-zero msghdr is valid.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = std::ptr::addr_of_mut!(addr).cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        // SAFETY: msg points at live buffers for the call.
+        let sent = unsafe { libc::sendmsg(fd, &msg, 0) };
+        println!("{how}: sendmsg {sent} {}", std::io::Error::last_os_error());
+    };
+    // SAFETY: plain calls; the descriptors are this test's to leak.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0);
+        println!("socket {fd} {}", std::io::Error::last_os_error());
+        println!("dgram socket: {}", if fd < 0 { "refused" } else { "made" });
+        if fd >= 0 {
+            send(fd, "socket");
+        }
+        let mut pair = [-1; 2];
+        let made = libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr());
+        println!("socketpair {made} {}", std::io::Error::last_os_error());
+        if made == 0 {
+            send(pair[0], "socketpair");
+        }
+    }
+}
+
 /// The job's directory is the one place a run writes.
 #[tokio::test]
 async fn a_confined_ffmpeg_writes_only_in_its_directory() {

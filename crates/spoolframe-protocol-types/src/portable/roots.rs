@@ -682,6 +682,38 @@ impl RootSignature {
             RootSignature::Ctap { .. } | RootSignature::WebAuthn { .. } => None,
         }
     }
+
+    /// The same signature in its canonical form (PROTOCOL.md, "Rival
+    /// states"): a security key's ECDSA signature with its S in the lower
+    /// half of the group order, as DER. Verifying accepts either half, as
+    /// security keys make both; what tells states apart
+    /// ([`super::PortableIdentityState::digest`] and `same_as`) reads this
+    /// form. An Ed25519 signature, and a DER signature that does not
+    /// parse (it verifies under no key), are as they are. The bytes sent
+    /// and stored are never changed.
+    pub(crate) fn canonical(&self) -> std::borrow::Cow<'_, RootSignature> {
+        use std::borrow::Cow;
+        let der = match self {
+            RootSignature::Ed25519(_) => return Cow::Borrowed(self),
+            RootSignature::Ctap { signature, .. } | RootSignature::WebAuthn { signature, .. } => {
+                signature
+            }
+        };
+        let Ok(parsed) = p256::ecdsa::Signature::from_der(der) else {
+            return Cow::Borrowed(self);
+        };
+        let low = parsed.normalize_s();
+        if low == parsed {
+            return Cow::Borrowed(self);
+        }
+        let mut canonical = self.clone();
+        if let RootSignature::Ctap { signature, .. } | RootSignature::WebAuthn { signature, .. } =
+            &mut canonical
+        {
+            *signature = low.to_der().as_bytes().to_vec();
+        }
+        Cow::Owned(canonical)
+    }
 }
 
 impl From<Signature> for RootSignature {
@@ -2005,5 +2037,51 @@ mod tests {
             client_data(WEBAUTHN_CREATE, &HANDLE),
         );
         assert_eq!(made.root(&HANDLE), Ok(root(&key)));
+    }
+
+    /// `signature`, a security key's, in its other valid encoding.
+    fn other_encoding(signature: &RootSignature) -> RootSignature {
+        let mut twin = signature.clone();
+        let (RootSignature::Ctap { signature: der, .. }
+        | RootSignature::WebAuthn { signature: der, .. }) = &mut twin
+        else {
+            unreachable!("a security key's")
+        };
+        let parsed = p256::ecdsa::Signature::from_der(der).unwrap();
+        let (r, s) = parsed.split_scalars();
+        let other = p256::ecdsa::Signature::from_scalars(r, -s).unwrap();
+        *der = other.to_der().as_bytes().to_vec();
+        twin
+    }
+
+    /// A state signed by a security key root, and the same state with its
+    /// signature in the other encoding: both verify, and they are one
+    /// state, with one digest.
+    #[test]
+    fn a_state_in_either_encoding_is_one_state() {
+        let key = signing(3);
+        let user = PortableUserId::from_bytes([5; 32]).unwrap();
+        let state = super::super::PortableIdentityState::signed_by(
+            user,
+            root(&key),
+            4,
+            super::super::StateChanges::default(),
+            1_750_000_000,
+            |m| good(&key, m),
+        )
+        .unwrap();
+        let mut twin = state.clone();
+        twin.signature = other_encoding(&state.signature);
+        assert_ne!(twin.signature, state.signature);
+        assert_eq!(state.verify(), Ok(()));
+        assert_eq!(twin.verify(), Ok(()));
+        assert!(twin.same_as(&state) && state.same_as(&twin));
+        assert_eq!(twin.digest(), state.digest());
+        assert_eq!(
+            super::super::newest_first(&twin, &state),
+            std::cmp::Ordering::Equal
+        );
+        // Either form is canonicalised to the one low-S signature.
+        assert_eq!(twin.signature.canonical(), state.signature.canonical());
     }
 }

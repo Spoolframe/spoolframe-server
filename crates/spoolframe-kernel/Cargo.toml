@@ -71,6 +71,8 @@ spoolframe-kernel = { path = ".", features = ["test-support"] }
 spoolframe-test-dir = { workspace = true }
 # Signs the portable credentials and states the store tests check (P7-02).
 ed25519-dalek = { workspace = true }
+# Flips a security key's signature (an s-flipped twin of a state).
+p256 = { workspace = true }
 futures-util = { workspace = true }
 # A stand-in subtitle site (subtitle_site).
 wiremock = { workspace = true }

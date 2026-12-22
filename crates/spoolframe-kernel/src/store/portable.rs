@@ -117,7 +117,11 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let (revocations, ended) = Self::take_revocations(&mut tx, &user, state, now).await?;
         Self::prune_revocations(&mut tx, &user, now).await?;
-        if changes_roots {
+        // A state already kept is not kept twice, in whatever encoding it
+        // comes. Rows are matched by `same_as`, not by the digest column,
+        // which hashes the signature as it came, so rows kept before this
+        // check match as well.
+        if changes_roots && !Self::root_state_kept(&mut tx, &user, state).await? {
             let mut digest = blake3::Hasher::new();
             digest.update(&state.signed_message());
             digest.update(
@@ -193,6 +197,25 @@ impl Store {
             newest,
             revocations,
         })
+    }
+
+    /// Whether `state` is one of `user`'s root-changing states kept here
+    /// ([`PortableIdentityState::same_as`]). A row that does not parse is
+    /// none.
+    async fn root_state_kept(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        user: &str,
+        state: &PortableIdentityState,
+    ) -> Result<bool, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM portable_root_states WHERE user_id = ?1")
+                .bind(user)
+                .fetch_all(&mut **tx)
+                .await?;
+        Ok(rows.iter().any(|json| {
+            serde_json::from_str::<PortableIdentityState>(json)
+                .is_ok_and(|kept| kept.same_as(state))
+        }))
     }
 
     /// Keep the root-changing states of `user` within [`MAX_ROOT_STATES`]
@@ -304,6 +327,60 @@ impl Store {
                 .await?;
         json.map(|json| serde_json::from_str(&json).map_err(super::decode_error))
             .transpose()
+    }
+
+    /// Pick each portable user's newest state again, by [`newest_first`],
+    /// from the newest kept and the root-changing states kept at its
+    /// revision: what the store does when it opens, so a newest chosen by
+    /// an earlier release's order is the one this release's order chooses
+    /// before any state is served or compared. A state of the same
+    /// revision that is not kept (one that changes no roots) is not
+    /// there to pick; it is weighed again when it next arrives. Rows that
+    /// do not parse are left as they are. How many newest states changed.
+    pub(super) async fn reselect_newest_identity_states(
+        pool: &sqlx::SqlitePool,
+    ) -> Result<u64, StoreError> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let newest: Vec<(String, i64, String)> =
+            sqlx::query_as("SELECT user_id, revision, state FROM portable_identity_states")
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut changed = 0;
+        for (user, revision, json) in newest {
+            let Ok(stored) = serde_json::from_str::<PortableIdentityState>(&json) else {
+                continue;
+            };
+            let kept: Vec<String> = sqlx::query_scalar(
+                "SELECT state FROM portable_root_states WHERE user_id = ?1 AND revision = ?2",
+            )
+            .bind(&user)
+            .bind(revision)
+            .fetch_all(&mut *tx)
+            .await?;
+            let first = kept
+                .iter()
+                .filter_map(|json| serde_json::from_str::<PortableIdentityState>(json).ok())
+                .filter(|kept| kept.user == stored.user && kept.revision == stored.revision)
+                .min_by(newest_first);
+            let Some(first) = first.filter(|first| newest_first(first, &stored) == Ordering::Less)
+            else {
+                continue;
+            };
+            sqlx::query("UPDATE portable_identity_states SET state = ?2 WHERE user_id = ?1")
+                .bind(&user)
+                .bind(serde_json::to_string(&first).expect("an identity state always serializes"))
+                .execute(&mut *tx)
+                .await?;
+            changed += 1;
+        }
+        tx.commit().await?;
+        if changed > 0 {
+            tracing::info!(
+                users = changed,
+                "picked portable identities' newest states again by this release's order"
+            );
+        }
+        Ok(changed)
     }
 
     /// Whether any valid state seen here revokes `user`'s `key`, by a
@@ -662,7 +739,7 @@ mod tests {
     // P7-08.
 
     use spoolframe_protocol::portable::soft_key::SoftKey;
-    use spoolframe_protocol::portable::{IdentityGenesis, RootKey, StateChanges};
+    use spoolframe_protocol::portable::{IdentityGenesis, RootKey, RootSignature, StateChanges};
 
     fn genesis_of(keys: &[&SoftKey]) -> IdentityGenesis {
         let handle = [0x33; 32];
@@ -794,6 +871,107 @@ mod tests {
         )
         .unwrap();
         assert!(store.accept_identity_state(&forged, T).await.is_err());
+    }
+
+    /// `signature`, a security key's, in its other valid encoding.
+    fn other_encoding(signature: &RootSignature) -> RootSignature {
+        let mut twin = signature.clone();
+        let (RootSignature::Ctap { signature: der, .. }
+        | RootSignature::WebAuthn { signature: der, .. }) = &mut twin
+        else {
+            unreachable!("a security key's")
+        };
+        let parsed = p256::ecdsa::Signature::from_der(der).unwrap();
+        let (r, s) = parsed.split_scalars();
+        let other = p256::ecdsa::Signature::from_scalars(r, -s).unwrap();
+        *der = other.to_der().as_bytes().to_vec();
+        twin
+    }
+
+    /// A state a security key signed, and the same state with its
+    /// signature in the other encoding, in either order: one root state is
+    /// kept, and the second does not replace the newest.
+    #[tokio::test]
+    async fn a_state_in_either_encoding_is_kept_once() {
+        for twin_first in [false, true] {
+            let store = test_store(&format!("portable-encodings-{twin_first}")).await;
+            let a = SoftKey::from_seed(3);
+            let genesis = genesis_of(&[&a]);
+            store.accept_genesis(&genesis, T).await.unwrap();
+            let state = key_state(&genesis, &a, 1);
+            let mut twin = state.clone();
+            twin.signature = other_encoding(&state.signature);
+            assert_ne!(twin.signature, state.signature);
+            let (first, then) = if twin_first {
+                (&twin, &state)
+            } else {
+                (&state, &twin)
+            };
+            assert!(newest(&store, first).await);
+            assert!(!newest(&store, then).await, "twin first: {twin_first}");
+            let (kept,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM portable_root_states WHERE user_id = ?1")
+                    .bind(genesis.user().to_string())
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(kept, 1, "twin first: {twin_first}");
+            assert_eq!(
+                store.identity_state(genesis.user()).await.unwrap().as_ref(),
+                Some(first)
+            );
+        }
+    }
+
+    /// A store kept by an earlier release, whose newest of two rivals at
+    /// one revision is the one this release's order puts second: opened
+    /// again, its newest is the one this release's order puts first,
+    /// before any state arrives.
+    #[tokio::test]
+    async fn an_opened_store_picks_its_newest_again_from_kept_rivals() {
+        let dir = super::super::test_helpers::state_dir("portable-reselect").await;
+        let a = SoftKey::from_seed(3);
+        let genesis = genesis_of(&[&a]);
+        let rival = |revoked| {
+            PortableIdentityState::signed_by(
+                genesis.user(),
+                a.root(),
+                1,
+                StateChanges {
+                    revoked: vec![revoked],
+                    ..StateChanges::default()
+                },
+                T,
+                |m| a.assert(m),
+            )
+            .unwrap()
+        };
+        let (one, other) = (rival(entry(9)), rival(entry(11)));
+        let (first, second) = if newest_first(&one, &other) == Ordering::Less {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        {
+            let store = Store::open(dir.as_ref()).await.unwrap();
+            store.accept_genesis(&genesis, T).await.unwrap();
+            store.accept_identity_state(&first, T).await.unwrap();
+            store.accept_identity_state(&second, T).await.unwrap();
+            // As an earlier release, ordering by another digest, left it.
+            sqlx::query("UPDATE portable_identity_states SET state = ?2 WHERE user_id = ?1")
+                .bind(genesis.user().to_string())
+                .bind(serde_json::to_string(&second).unwrap())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            store.pool.close().await;
+        }
+        let store = Store::open(dir.as_ref()).await.unwrap();
+        assert_eq!(
+            store.identity_state(genesis.user()).await.unwrap(),
+            Some(first)
+        );
+        store.pool.close().await;
     }
 
     #[tokio::test]

@@ -31,6 +31,63 @@ pub fn default_filter(level: &str) -> String {
     format!("{level},iroh::net_report::report=error")
 }
 
+/// Dependencies whose lines below INFO are never logged: all of
+/// jsonrpsee's crates (`jsonrpsee-server`, `jsonrpsee_core::...`), as a
+/// target is a prefix.
+const HELD_BELOW_INFO: &[&str] = &["jsonrpsee"];
+
+/// A filter beside the one `SPOOLFRAME_LOG` or `-v` gives, which a line
+/// must pass as well: nothing below INFO from [`HELD_BELOW_INFO`]
+/// targets. Kept apart from that filter, as a more specific directive
+/// there (`jsonrpsee_core=trace`) would win over one added to it.
+///
+/// It cannot be lifted, by `SPOOLFRAME_LOG` or anything else, and that is
+/// deliberate: debugging the admin API's transport needs a build of its
+/// own.
+pub fn guard() -> tracing_subscriber::filter::Targets {
+    HELD_BELOW_INFO.iter().fold(
+        tracing_subscriber::filter::Targets::new().with_default(tracing::Level::TRACE),
+        |targets, target| targets.with_target(*target, tracing::Level::INFO),
+    )
+}
+
+/// The filter `-v` given `verbose` times or, overriding it, `env` (what
+/// `SPOOLFRAME_LOG` holds) gives. `env` is a full filter expression, e.g.
+/// `spoolframe_server=trace`; its `spoolframe_server` directives reach
+/// the crates the server's modules move to as well (RFC-016).
+pub fn filter(verbose: u8, env: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let level = match verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    tracing_subscriber::EnvFilter::new(match env {
+        Some(env) => split_targets(env),
+        None => default_filter(level),
+    })
+}
+
+/// `base` with the server's logging on it, as every command has it:
+/// `filter` and [`guard`], then the lines as text to `writer` and into
+/// `ring` (the web UI's Logs page), the same lines.
+pub fn subscriber<S, W>(
+    base: S,
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+    colour: bool,
+    ring: Arc<LogRing>,
+) -> impl Subscriber + Send + Sync
+where
+    S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt as _;
+    base.with(filter)
+        .with(guard())
+        .with(text_layer(writer, colour))
+        .with(RingLayer(ring))
+}
+
 /// The library's crate split (RFC-016): which crate each top-level module
 /// of `spoolframe_server` goes to, and the crates in order. The ratchet's
 /// own table, so the two never differ.

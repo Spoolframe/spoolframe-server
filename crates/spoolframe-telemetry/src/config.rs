@@ -24,7 +24,7 @@ pub enum Sampling {
 }
 
 /// What to export to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub endpoint: String,
     pub protocol: Protocol,
@@ -34,6 +34,33 @@ pub struct Config {
     pub metrics: bool,
     pub logs: bool,
     pub sampling: Sampling,
+}
+
+/// With each header's name and not its value, which may be a key.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            endpoint,
+            protocol,
+            headers,
+            traces,
+            metrics,
+            logs,
+            sampling,
+        } = self;
+        f.debug_struct("Config")
+            .field("endpoint", endpoint)
+            .field("protocol", protocol)
+            .field(
+                "headers",
+                &headers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("traces", traces)
+            .field("metrics", metrics)
+            .field("logs", logs)
+            .field("sampling", sampling)
+            .finish()
+    }
 }
 
 /// One kind of telemetry.

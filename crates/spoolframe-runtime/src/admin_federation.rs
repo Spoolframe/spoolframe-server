@@ -429,6 +429,8 @@ impl FederationApiServer for AdminApi {
         let library = library
             .parse()
             .map_err(|_| error(error_code::INVALID_INPUT, format!("no library {library}")))?;
+        // Not while a source is added or removed.
+        let _sources = self.changing_sources().await;
         let mut grants = federation
             .share(&PeerId::from(peer), &[library], &by)
             .await
@@ -443,6 +445,7 @@ impl FederationApiServer for AdminApi {
         library: String,
     ) -> RpcResult<()> {
         let (federation, by) = self.pair_change(ext).await?;
+        let _sources = self.changing_sources().await;
         // Text that is no library id was never shared: the same answer.
         let revoked = match library.parse::<spoolframe_types::LibraryId>() {
             Ok(library) => federation

@@ -63,6 +63,11 @@ impl Rules {
         )
     }
 
+    /// Every source with a row, by its id.
+    fn sources(&self) -> impl Iterator<Item = LibraryId> + '_ {
+        self.0.keys().filter_map(|source| source.parse().ok())
+    }
+
     /// Whether `principal` may see `source`, by its rule alone.
     fn sees(&self, source: &LibraryId, principal: &str) -> bool {
         self.0
@@ -179,10 +184,14 @@ impl Sharing {
         Some(composite.server_name(composite.first()).await)
     }
 
-    /// The sources hidden from `actor` now.
+    /// The sources hidden from `actor` now: of those configured, and of
+    /// every source with a row, so a row holds whichever sources are
+    /// configured. Hiding one that is not served hides nothing.
     pub fn hidden_from(&self, actor: &Actor) -> BTreeSet<LibraryId> {
-        let sources = self.sources();
-        self.rules.read().hidden(&sources, actor)
+        let mut sources: BTreeSet<LibraryId> = self.sources().into_iter().collect();
+        let rules = self.rules.read();
+        sources.extend(rules.sources());
+        rules.hidden(&sources, actor)
     }
 
     /// Who is told when a source's sharing changes.
@@ -404,6 +413,27 @@ mod tests {
             affected(Some(&narrowed), false, &people(&[dave])),
             Affected::Some(vec![carol, dave])
         );
+    }
+
+    /// A narrowed source is hidden while no libraries are configured as
+    /// while some are.
+    #[tokio::test]
+    async fn a_narrowed_source_is_hidden_with_no_libraries_configured() {
+        let store = crate::store::test_helpers::test_store("sharing-unconfigured").await;
+        let sharing = Sharing::load(store.clone(), None).await.unwrap();
+        let (carol, dave) = (local(1), local(2));
+        let kids = id("plex:2");
+        sharing
+            .set(&kids, false, &[carol.to_string()].into(), "root")
+            .await
+            .unwrap();
+        assert!(sharing.sources().is_empty());
+        assert_eq!(
+            sharing.hidden_from(&actor(dave, false)),
+            BTreeSet::from([kids])
+        );
+        assert!(sharing.hidden_from(&actor(carol, false)).is_empty());
+        assert!(sharing.hidden_from(&actor(dave, true)).is_empty());
     }
 
     /// Review of P9-12: a guest whose access is removed loses the

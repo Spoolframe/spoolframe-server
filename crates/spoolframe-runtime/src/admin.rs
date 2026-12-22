@@ -808,6 +808,12 @@ pub async fn serve(
         signed_in: Arc::default(),
         public_url: origins.public_url().map(str::to_owned),
     };
+    let methods = methods(&api);
+    crate::admin_http::serve(listen, api, methods, origins, proxies).await
+}
+
+/// Every namespace's methods, over `api`.
+fn methods(api: &AdminApi) -> jsonrpsee::Methods {
     let mut methods = AdminApiServer::into_rpc(api.clone());
     methods
         .merge(MeApiServer::into_rpc(api.clone()))
@@ -817,7 +823,7 @@ pub async fn serve(
             api.clone(),
         ))
         .expect("the federation namespace shares no name");
-    crate::admin_http::serve(listen, api, methods.into(), origins, proxies).await
+    methods.into()
 }
 
 #[derive(Clone)]
@@ -2010,11 +2016,17 @@ fn recent(user: &ApiSessionUser, now: i64) -> RpcResult<()> {
 /// ids and file hashes. And the copy and download areas (`optimized.*`,
 /// `downloads.*`): the server removes the files it no longer wants
 /// there, so a folder named by mistake, or on purpose, loses some.
+/// And the libraries (`libraries`): which sources are served is what
+/// each one's sharing applies to, and the methods that change them one
+/// by one (`libraryRemove`, `sourceSharingSet`) ask for a recent
+/// sign-in, so setting or unsetting the whole list asks for one too
+/// (review of 0.22).
 fn sensitive_setting(key: &str) -> bool {
     key.starts_with("admin.")
         || key.starts_with("opensubtitles.")
         || key.starts_with("subdl.")
         || key == "subtitles.sources"
+        || key == "libraries"
         || key.starts_with("mcp.")
         || key.starts_with("http_playback.")
         || key.starts_with("auth.")
@@ -2285,11 +2297,15 @@ impl AdminApi {
                     tracing::info!(username = %record.username, provider, "a disabled user tried to sign in");
                     return Ok(back(page, "failed", Some(provider)));
                 }
-                let token = self
-                    .auth
-                    .open_api_session(user, SignedInWith::Sso)
-                    .await
-                    .map_err(internal)?;
+                let token = match self.auth.open_api_session(user, SignedInWith::Sso).await {
+                    Ok(token) => token,
+                    // Disabled after the check above: refused as it is.
+                    Err(crate::store::sessions::NewSessionError::Withdrawn) => {
+                        tracing::info!(username = %record.username, provider, "a disabled user tried to sign in");
+                        return Ok(back(page, "failed", Some(provider)));
+                    }
+                    Err(e) => return Err(internal(e)),
+                };
                 tracing::info!(username = %record.username, provider, "signed in with a sign-in provider (API session)");
                 Ok(SsoOutcome::SignedIn {
                     done: LoggedIn {
@@ -2850,7 +2866,7 @@ impl MeApiServer for AdminApi {
         code: String,
         remember: bool,
     ) -> RpcResult<()> {
-        let (_, user) = self.recently_signed_in(ext).await?;
+        let (session, user) = self.recently_signed_in(ext).await?;
         let (code, guess) = self.sign_in_code(ext, user, &code)?;
         // No endpoint approves here: a web session is never the device
         // that waits.
@@ -2863,7 +2879,7 @@ impl MeApiServer for AdminApi {
         self.auth.guessed_right(guess);
         match self
             .auth
-            .approve_device(user.user, &claim, remember, user.signed_in_with)
+            .approve_device(user.user, &session, &claim, remember)
             .await
         {
             Ok(Approval::SignedIn) => {
@@ -4939,23 +4955,21 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<SourceSharing> {
         let user = self.recent_admin(ext).await?;
         let by = self.account(user).await?.username;
-        // Libraries not chosen yet are chosen first, so each is a source.
-        if let Some(settings) = &self.settings
-            && settings
-                .off_task({
-                    let by = by.clone();
-                    move |s| async move { s.libraries_choose(&by).await }
-                })
-                .await?
-        {
-            self.wait_for_source(&source).await;
-        }
         // The pairs and the sharing row written together, in a task of
-        // their own: a client that leaves does not part them.
+        // their own: a client that leaves does not part them. Not while
+        // a source is added or removed.
         let this = self.clone();
-        crate::runtime::to_the_end(
-            async move { this.set_source_sharing(&source, change, &by).await },
-        )
+        crate::runtime::to_the_end(async move {
+            let _sources = this.changing_sources().await;
+            // Libraries not chosen yet are chosen first, so each is a
+            // source.
+            if let Some(settings) = &this.settings
+                && settings.libraries_choose(&by).await?
+            {
+                this.wait_for_source(&source).await;
+            }
+            this.set_source_sharing(&source, change, &by).await
+        })
         .await
     }
 
@@ -5036,9 +5050,17 @@ impl AdminApiServer for AdminApi {
 
     async fn library_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
-        Ok(settings
-            .off_task(move |s| async move { s.library_remove(&id, &by).await })
-            .await?)
+        // Its pairs' grants revoked, then it is removed, in a task of
+        // their own: a client that leaves does not part them, and a
+        // removal that fails after the grants went can be asked again.
+        let (this, settings) = (self.clone(), settings.clone());
+        crate::runtime::to_the_end(async move {
+            let _sources = settings.changing_sources().await;
+            this.drop_grants(|library| library.to_string() == id, &by)
+                .await?;
+            Ok(settings.library_remove(&id, &by).await?)
+        })
+        .await
     }
 
     async fn plex_server_add(
@@ -5120,7 +5142,9 @@ impl AdminApiServer for AdminApi {
         let set = {
             let (id, by) = (id.clone(), by.clone());
             settings
-                .off_task(move |s| async move { s.plex_server_set_token(&id, &token, &by).await })
+                .off_task(move |s| async move {
+                    s.plex_server_set_token_at(&id, &url, &token, &by).await
+                })
                 .await
         };
         set?;
@@ -5151,9 +5175,21 @@ impl AdminApiServer for AdminApi {
         // sources, which the owner asks one for, though it sends no token
         // anywhere new (finding 47).
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
-        Ok(settings
-            .off_task(move |s| async move { s.plex_server_remove(&id, &by).await })
-            .await?)
+        let (this, settings) = (self.clone(), settings.clone());
+        crate::runtime::to_the_end(async move {
+            let _sources = settings.changing_sources().await;
+            // Its sources' grants go first, as a removed source's do.
+            this.drop_grants(
+                |library| {
+                    library.namespace() == spoolframe_types::Namespace::Plex
+                        && crate::catalog::ids::library_local(library).0 == id
+                },
+                &by,
+            )
+            .await?;
+            Ok(settings.plex_server_remove(&id, &by).await?)
+        })
+        .await
     }
 
     async fn catalog_library(&self, ext: &Extensions, id: String) -> RpcResult<CatalogLibrary> {
@@ -6878,6 +6914,187 @@ mod tests {
                 .all(|b| spoolframe_protocol::invite::CODE_ALPHABET.contains(&b))
         );
         assert_ne!(SetupCode::generate().unwrap(), code);
+    }
+
+    /// What the log tests sign in with, and the cookie a browser sends
+    /// beside the session's.
+    const PASSWORD: &str = "sentinel-password-5c1f";
+    const OTHER_COOKIE: &str = "sentinel-cookie-9b2e";
+
+    /// `subscriber` as the process's, writing to what it returns: for
+    /// the listener's worker threads too. Its test runs alone, as tracing
+    /// decides once per call site.
+    fn log_into<S>(
+        subscriber: impl FnOnce(crate::test_support::Captured) -> S,
+    ) -> crate::test_support::Captured
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        let log = crate::test_support::Captured::default();
+        tracing::subscriber::set_global_default(subscriber(log.clone())).unwrap();
+        tracing::trace!("the log is at trace");
+        log
+    }
+
+    /// A trace-level plain subscriber: no filter of the server's.
+    fn everything(
+        log: crate::test_support::Captured,
+    ) -> impl tracing::Subscriber + Send + Sync + 'static {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("trace"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(log),
+            )
+    }
+
+    /// `log` as text, checked to hold trace lines.
+    fn text(log: &crate::test_support::Captured) -> String {
+        let text = String::from_utf8(log.0.lock().clone()).unwrap();
+        assert!(text.contains("the log is at trace"), "{text}");
+        text
+    }
+
+    /// An admin listener over a store with alice in it, her password
+    /// [`PASSWORD`], run by `run` on a runtime of its own.
+    fn with_listener<T>(run: impl AsyncFnOnce(SocketAddr) -> T) -> T {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = crate::store::test_helpers::state_dir("admin-log").await;
+            let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+            let phc = hash_password(PASSWORD).await.unwrap();
+            store
+                .add_user("alice", None, &phc, Role::Consumer)
+                .await
+                .unwrap();
+            let api = api(Auth::new(store));
+            let (addr, handle) = crate::admin_http::serve(
+                "127.0.0.1:0".parse().unwrap(),
+                api.clone(),
+                methods(&api),
+                Origins::default(),
+                TrustedProxies::default(),
+            )
+            .await
+            .unwrap();
+            let out = run(addr).await;
+            handle.stop().unwrap();
+            handle.stopped().await;
+            drop(dir);
+            out
+        })
+    }
+
+    /// Signed in as the CLI signs in: the session's token.
+    async fn cli_sign_in(addr: SocketAddr) -> String {
+        use spoolframe_admin_api::MeApiClient as _;
+        crate::admin_cli::connect(addr, None)
+            .await
+            .unwrap()
+            .login(spoolframe_admin_api::Credentials {
+                username: "alice".into(),
+                password: PASSWORD.into(),
+            })
+            .await
+            .unwrap()
+            .token
+    }
+
+    /// A call as a browser makes one, with `token` in its cookie beside
+    /// [`OTHER_COOKIE`], or as `bearer` when given.
+    async fn call_with(addr: SocketAddr, token: &str, bearer: Option<&str>) {
+        use spoolframe_admin_api::MeApiClient as _;
+        let mut headers = jsonrpsee::ws_client::HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!(
+                "other={OTHER_COOKIE}; {}={token}",
+                crate::admin_http::COOKIE
+            )
+            .parse()
+            .unwrap(),
+        );
+        if let Some(bearer) = bearer {
+            headers.insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        }
+        // Whether the call is let through does not matter here.
+        let _ = jsonrpsee::ws_client::WsClientBuilder::default()
+            .set_rpc_middleware(jsonrpsee::ws_client::RpcServiceBuilder::new())
+            .set_headers(headers)
+            .build(format!("ws://{addr}"))
+            .await
+            .unwrap()
+            .who_am_i()
+            .await;
+    }
+
+    /// The server's own logging, at `-vv`: no secret of a sign-in or of
+    /// the calls after it is in it.
+    #[test]
+    fn the_server_s_log_holds_no_secret() {
+        if !crate::test_support::alone(module_path!(), "the_server_s_log_holds_no_secret")
+        {
+            return;
+        }
+        let log = log_into(|log| {
+            crate::logs::subscriber(
+                tracing_subscriber::registry(),
+                crate::logs::filter(2, None),
+                log,
+                false,
+                Arc::new(crate::logs::LogRing::new(10)),
+            )
+        });
+        let token = with_listener(async |addr| {
+            let token = cli_sign_in(addr).await;
+            crate::admin_cli::connect(addr, Some(&token)).await.unwrap();
+            call_with(addr, &token, None).await;
+            token
+        });
+        let text = text(&log);
+        for (what, secret) in [
+            ("password", PASSWORD),
+            ("token", &token),
+            ("cookie", OTHER_COOKIE),
+        ] {
+            assert!(!text.contains(secret), "the {what} is in the log:\n{text}");
+        }
+    }
+
+    /// The CLI's client logs nothing of what it sends, under any filter.
+    #[test]
+    fn the_cli_s_client_keeps_its_calls_out_of_the_log() {
+        if !crate::test_support::alone(module_path!(), "the_cli_s_client_keeps_its_calls_out_of_the_log") {
+            return;
+        }
+        let log = log_into(everything);
+        with_listener(cli_sign_in);
+        let text = text(&log);
+        assert!(!text.contains(PASSWORD), "{text}");
+    }
+
+    /// The RPC service is given no cookie and no Bearer header, under
+    /// any filter.
+    #[test]
+    fn the_rpc_service_gets_only_the_headers_it_needs() {
+        if !crate::test_support::alone(
+            module_path!(),
+            "the_rpc_service_gets_only_the_headers_it_needs",
+        ) {
+            return;
+        }
+        const BEARER: &str = "sentinel-bearer-3d7a";
+        let log = log_into(everything);
+        with_listener(async |addr| call_with(addr, "a-session", Some(BEARER)).await);
+        let text = text(&log);
+        assert!(!text.contains(OTHER_COOKIE), "{text}");
+        assert!(!text.contains(BEARER), "{text}");
     }
 }
 

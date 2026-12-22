@@ -13,8 +13,8 @@
 //!   for one exception, below). No TCP connect or bind (ABI 4), no signal
 //!   or abstract Unix socket out of the run (ABI 6).
 //! - **seccomp**, unless `off`: no new processes (threads only), no sockets
-//!   but Unix ones and no `connect` at all, and none of the calls an escape
-//!   uses: `ptrace`, `mount`, namespaces, keyrings, `bpf`, `io_uring`, …
+//!   but Unix stream and seqpacket ones and no `connect` at all, and none
+//!   of the calls an escape uses: `ptrace`, `mount`, namespaces, keyrings, `bpf`, `io_uring`, …
 //! - **always**, confined or not: a clean environment (a short allowlist,
 //!   and `HOME` and `TMPDIR` in the job's directory), resource limits
 //!   (memory, CPU time, file size, no core dumps), and a process group of
@@ -1856,18 +1856,25 @@ fn refused_calls() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::Backe
             0,
         )?])?],
     );
-    // No network but Unix sockets.
-    calls.insert(
-        libc::SYS_socket,
-        vec![SeccompRule::new(vec![SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Ne,
-            libc::AF_UNIX as u64,
-        )?])?],
-    );
-    // Nor a datagram sent to a named socket without connecting: send(2)
-    // gives sendto(2) no address.
+    // No network but Unix sockets, and of those only the connected kinds,
+    // stream and seqpacket, made by socket(2) or socketpair(2). ffmpeg,
+    // ffprobe and tesseract make none (strace of a probe, an encode, a
+    // tile, an OCR run, and VA-API and Vulkan runs on AMD). CUDA, for
+    // NVENC and NVDEC, makes seqpacket sockets: one bound to an abstract
+    // name of its own, to pass UVM descriptors, and one that tries the
+    // MPS control socket, whose connect is refused here as on a host
+    // without MPS.
+    let not_connected_kind = not_connected_kind()?;
+    let mut socket = not_connected_kind.clone();
+    socket.push(SeccompRule::new(vec![SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )?])?);
+    calls.insert(libc::SYS_socket, socket);
+    calls.insert(libc::SYS_socketpair, not_connected_kind);
+    // sendto(2) with an address: send(2) gives it none.
     calls.insert(
         libc::SYS_sendto,
         vec![SeccompRule::new(vec![SeccompCondition::new(
@@ -1898,6 +1905,26 @@ fn refused_calls() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::Backe
             .collect::<Result<_, _>>()?,
     );
     Ok(calls)
+}
+
+/// Rules matching a socket(2) or socketpair(2) whose type (argument 1,
+/// less `SOCK_NONBLOCK` and `SOCK_CLOEXEC`) is anything but
+/// `SOCK_STREAM` or `SOCK_SEQPACKET`. seccomp has no masked not-equal, so
+/// each other type gets a rule of its own.
+fn not_connected_kind() -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    /// The type's bits in the argument (the kernel's `SOCK_TYPE_MASK`).
+    const SOCK_TYPE_MASK: u64 = 0xf;
+    (0..=SOCK_TYPE_MASK)
+        .filter(|kind| ![libc::SOCK_STREAM, libc::SOCK_SEQPACKET].contains(&(*kind as i32)))
+        .map(|kind| {
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                kind,
+            )?])
+        })
+        .collect()
 }
 
 #[cfg(test)]

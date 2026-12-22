@@ -323,7 +323,7 @@ fn matroska<R: Read + Seek>(file: &mut Bounded<'_, R>) -> Result<Indexed, NoInde
     // The top-level elements up to the first Cluster: where the muxer
     // puts the SeekHead, Info and Tracks, and sometimes the Cues.
     let mut found = Parts::default();
-    let mut seek_heads = Vec::new();
+    let mut seek_heads = SeekHeads::default();
     let mut pos = data;
     for _ in 0..MAX_ELEMENTS {
         if pos >= end {
@@ -332,7 +332,11 @@ fn matroska<R: Read + Seek>(file: &mut Bounded<'_, R>) -> Result<Indexed, NoInde
         let h = header_at(file, pos, "a top-level element")?;
         match h.id {
             CLUSTER => break,
-            SEEK_HEAD => seek_heads.push(pos),
+            SEEK_HEAD => {
+                if seek_heads.name(pos) {
+                    seek_heads.push(pos);
+                }
+            }
             INFO => found.info = Some(pos),
             TRACKS => found.tracks = Some(pos),
             CUES => found.cues = Some(pos),
@@ -343,13 +347,11 @@ fn matroska<R: Read + Seek>(file: &mut Bounded<'_, R>) -> Result<Indexed, NoInde
     }
     // The rest from the SeekHead: the Cues are usually after the
     // Clusters. One SeekHead may point at a second.
-    let mut read_heads = 0;
-    while let Some(at) = seek_heads.pop() {
-        read_heads += 1;
-        if read_heads > 2 {
-            break;
-        }
+    while let Some(at) = seek_heads.next() {
         let body = element(file, at, SEEK_HEAD, "the SeekHead")?;
+        // Of the SeekHeads this one names, the last not named before is
+        // the one read next.
+        let mut next_head = None;
         for seek in children(&body, "the SeekHead") {
             let (id, seek) = seek?;
             if id != SEEK {
@@ -371,13 +373,16 @@ fn matroska<R: Read + Seek>(file: &mut Bounded<'_, R>) -> Result<Indexed, NoInde
                 Ok(INFO) => &mut found.info,
                 Ok(TRACKS) => &mut found.tracks,
                 Ok(CUES) => &mut found.cues,
-                Ok(SEEK_HEAD) if at != data && !seek_heads.contains(&at) => {
-                    seek_heads.push(at);
+                Ok(SEEK_HEAD) if at != data && seek_heads.name(at) => {
+                    next_head = Some(at);
                     continue;
                 }
                 _ => continue,
             };
             slot.get_or_insert(at);
+        }
+        if let Some(at) = next_head {
+            seek_heads.push(at);
         }
     }
 
@@ -434,6 +439,63 @@ fn matroska<R: Read + Seek>(file: &mut Bounded<'_, R>) -> Result<Indexed, NoInde
     // A CueTime is unsigned: none is before 0.
     finish(IndexKind::Cues, times, None)
 }
+
+/// The most SeekHeads read: the one before the Clusters, and one it
+/// points at.
+const MAX_SEEK_HEADS: usize = 2;
+
+/// The SeekHeads to read, last queued first, and every position named so
+/// far, held in a set.
+#[derive(Default)]
+struct SeekHeads {
+    pending: Vec<u64>,
+    named: std::collections::HashSet<Position>,
+    read: usize,
+}
+
+impl SeekHeads {
+    /// The next SeekHead to read, while fewer than [`MAX_SEEK_HEADS`]
+    /// have been.
+    fn next(&mut self) -> Option<u64> {
+        if self.read == MAX_SEEK_HEADS {
+            return None;
+        }
+        let at = self.pending.pop()?;
+        self.read += 1;
+        Some(at)
+    }
+
+    /// Note the SeekHead at `at`: whether it had not been named before.
+    fn name(&mut self, at: u64) -> bool {
+        self.named.insert(Position(at))
+    }
+
+    /// Read the SeekHead at `at` next, named or not.
+    fn push(&mut self, at: u64) {
+        self.pending.push(at);
+    }
+}
+
+/// A SeekHead's position in the file, as [`SeekHeads`] keeps it. Tests
+/// count its comparisons.
+#[derive(Debug, Clone, Copy)]
+struct Position(u64);
+
+impl std::hash::Hash for Position {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for Position {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        tests::POSITION_COMPARISONS.set(tests::POSITION_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
+}
+
+impl Eq for Position {}
 
 /// The data of the element at `pos`, which must be an `id`.
 fn element<R: Read + Seek>(
@@ -845,6 +907,11 @@ fn edit(trak: &[u8], scale: u32, movie_scale: u32) -> Result<Edit, NoIndex> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many times two [`Position`]s were compared on this thread.
+        pub(super) static POSITION_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn read_bytes(bytes: &[u8]) -> Result<Indexed, NoIndex> {
         read(&mut std::io::Cursor::new(bytes), bytes.len() as u64)
     }
@@ -936,6 +1003,76 @@ mod tests {
             read_bytes(&matroska_with(Some(audio_only))),
             Err(NoIndex::NoCues)
         );
+    }
+
+    /// A Seek pointing at a SeekHead.
+    fn seek_to_head(position: u64) -> Vec<u8> {
+        seek_to(SEEK_HEAD, position)
+    }
+
+    /// A Seek pointing at element `id`, with a fixed-size position.
+    fn seek_to(id: u32, position: u64) -> Vec<u8> {
+        el(
+            SEEK,
+            &[
+                uint_el(SEEK_ID, u64::from(id)),
+                uint_el(SEEK_POSITION, position),
+            ]
+            .concat(),
+        )
+    }
+
+    /// Each SeekHead a SeekHead names is looked up among those named
+    /// before, not compared with each of them in turn.
+    #[test]
+    fn the_seek_heads_named_are_looked_up() {
+        const SEEKS: u64 = 100_000;
+        let ebml = el(EBML, &el(DOC_TYPE, b"matroska"));
+        let seeks: Vec<u8> = (1..=SEEKS).flat_map(seek_to_head).collect();
+        let file = [ebml, el(SEGMENT, &el(SEEK_HEAD, &seeks))].concat();
+        POSITION_COMPARISONS.set(0);
+        // The SeekHead read second, at position SEEKS, is not one.
+        assert_eq!(read_bytes(&file), Err(NoIndex::Malformed("the SeekHead")));
+        let comparisons = POSITION_COMPARISONS.get();
+        assert!(
+            comparisons <= SEEKS as usize,
+            "{comparisons} comparisons for {SEEKS} Seeks"
+        );
+    }
+
+    /// A SeekHead naming SeekHeads A, B and A again: the one read is the
+    /// last named for the first time, B, as a stack of each named once
+    /// gives it.
+    #[test]
+    fn the_seek_head_read_next_is_the_last_newly_named() {
+        let ebml = el(EBML, &el(DOC_TYPE, b"matroska"));
+        let video = el(
+            TRACK_ENTRY,
+            &[uint_el(TRACK_NUMBER, 1), uint_el(TRACK_TYPE, 1)].concat(),
+        );
+        let tracks = el(TRACKS, &video);
+        let cluster = el(CLUSTER, &[0; 16]);
+        // Sizes are fixed (8-byte sizes and values): lay out with zeros
+        // first.
+        let first_len = el(
+            SEEK_HEAD,
+            &[seek_to_head(0), seek_to_head(0), seek_to_head(0)].concat(),
+        )
+        .len();
+        let a = el(SEEK_HEAD, &[]);
+        let b_len = el(SEEK_HEAD, &seek_to(CUES, 0)).len();
+        let a_at = (first_len + tracks.len() + cluster.len()) as u64;
+        let b_at = a_at + a.len() as u64;
+        let cues_at = b_at + b_len as u64;
+        let first = el(
+            SEEK_HEAD,
+            &[seek_to_head(a_at), seek_to_head(b_at), seek_to_head(a_at)].concat(),
+        );
+        let b = el(SEEK_HEAD, &seek_to(CUES, cues_at));
+        let cues = el(CUES, &[cue(0, 1), cue(2000, 1)].concat());
+        let segment = [first, tracks, cluster, a, b, cues].concat();
+        let file = [ebml, el(SEGMENT, &segment)].concat();
+        assert_eq!(read_bytes(&file).unwrap().times_ms, [0, 2000]);
     }
 
     #[test]

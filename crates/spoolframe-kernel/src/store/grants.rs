@@ -205,7 +205,11 @@ impl Store {
 
     /// Record a session for granted portable user `credential.user` on
     /// `endpoint_id`, opened with `credential`, expiring at `expires_at`
-    /// or when the credential does, whichever is first.
+    /// or when the credential does, whichever is first. Only if their grant
+    /// is live, checked in the same write transaction as the insert: a
+    /// revoke that committed while the sign-in was checked ended the
+    /// sessions there were, and this refuses the one still to come, which
+    /// a new grant would otherwise bring back.
     pub async fn create_portable_session(
         &self,
         token_hash: &str,
@@ -214,8 +218,18 @@ impl Store {
         device_name: Option<&str>,
         platform: Platform,
         expires_at: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), super::sessions::NewSessionError> {
+        let mut tx = self.begin_write().await?;
         let now = self.now();
+        let granted: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM portable_grants WHERE portable_user_id = ?1 AND revoked_at IS NULL",
+        )
+        .bind(credential.user.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if granted.is_none() {
+            return Err(super::sessions::NewSessionError::Withdrawn);
+        }
         sqlx::query(
             "INSERT INTO portable_sessions \
                (token_hash, portable_user_id, endpoint_id, device_name, platform, \
@@ -231,8 +245,9 @@ impl Store {
         .bind(expires_at.min(credential.expires_at))
         .bind(credential.device_key.to_string())
         .bind(credential.expires_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -487,6 +502,45 @@ mod tests {
         let now = store.now();
         assert!(store.renew_portable_session("h", now, 3600).await.unwrap());
         assert!(!store.renew_portable_session("h", now, 3600).await.unwrap());
+    }
+
+    /// A portable sign-in that found Sam's grant live, whose session is
+    /// written only after the revoke committed: refused, so a new grant
+    /// brings no session back. Fails if the write did not check the grant
+    /// again: the row was made after the revoke deleted theirs, and came
+    /// alive with the next grant.
+    #[tokio::test]
+    async fn a_session_written_after_its_grant_was_revoked_is_refused() {
+        let store = test_store("grant-revoked-before-write").await;
+        store.grant_portable(user(7), None, None).await.unwrap();
+        // The sign-in's own check.
+        assert!(store.grant_of(user(7)).await.unwrap().is_some());
+        assert!(store.revoke_grant(user(7)).await.unwrap());
+        let refused = store
+            .create_portable_session(
+                "h",
+                &binding(&store, 7),
+                &crate::store::test_helpers::key("ep"),
+                None,
+                Platform::Tvos,
+                store.now() + 3600,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(super::super::sessions::NewSessionError::Withdrawn)
+            ),
+            "{refused:?}"
+        );
+        assert!(store.grant_portable(user(7), None, None).await.unwrap());
+        assert!(
+            store
+                .use_portable_session("h", &crate::store::test_helpers::key("ep"), 3600)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

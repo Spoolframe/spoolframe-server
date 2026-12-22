@@ -74,7 +74,94 @@ pub(super) async fn revoke_all(
     rows.iter().map(record).collect()
 }
 
+/// What [`Store::set_library_grants`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryGrants {
+    /// The library is shared with exactly the pairs asked for now.
+    Set {
+        /// The grants of pairs not asked for, revoked.
+        revoked: Vec<GrantRecord>,
+        /// The grants made for pairs asked for that had none.
+        granted: Vec<GrantRecord>,
+    },
+    /// This pair asked for is not a live pair: nothing changed.
+    NotLive(PeerId),
+}
+
 impl Store {
+    /// Share `library` with exactly the live pairs `peers`, by
+    /// `granted_by`, in one transaction: every pair is checked live before
+    /// any grant changes, and the grants revoked and made commit together
+    /// or not at all. A pair that had a grant keeps it. What a revoked
+    /// pair was last given of the library (P8-02) is forgotten, as
+    /// [`Store::revoke_library_grant`] forgets it.
+    pub async fn set_library_grants(
+        &self,
+        library: &spoolframe_types::LibraryId,
+        peers: &[PeerId],
+        granted_by: &str,
+    ) -> Result<LibraryGrants, StoreError> {
+        let mut tx = self.begin_write().await?;
+        for peer in peers {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM federation_peers \
+                 WHERE id = ?1 AND revoked_at IS NULL)",
+            )
+            .bind(peer)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !live {
+                tx.rollback().await?;
+                return Ok(LibraryGrants::NotLive(peer.clone()));
+            }
+        }
+        let now = self.now();
+        let kept = sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM federation_grants WHERE library = ?1 AND revoked_at IS NULL"
+        ))
+        .bind(library)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(record)
+        .collect::<Result<Vec<_>, _>>()?;
+        let mut revoked = Vec::new();
+        for grant in kept.iter().filter(|g| !peers.contains(&g.peer)) {
+            let row = sqlx::query(concat!(
+                "UPDATE federation_grants SET revoked_at = ?2 WHERE id = ?1 RETURNING ",
+                columns!()
+            ))
+            .bind(&grant.id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            revoked.push(record(&row)?);
+        }
+        let mut granted = Vec::new();
+        for peer in peers.iter().filter(|p| !kept.iter().any(|g| g.peer == **p)) {
+            let row = sqlx::query(concat!(
+                "INSERT INTO federation_grants (id, peer, library, granted_by, granted_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING ",
+                columns!()
+            ))
+            .bind(Uuid::now_v7().hyphenated().to_string())
+            .bind(peer)
+            .bind(library)
+            .bind(granted_by)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            granted.push(record(&row)?);
+        }
+        tx.commit().await?;
+        for grant in &revoked {
+            self.forget_sync_states(&grant.peer, Some(library)).await?;
+        }
+        Ok(LibraryGrants::Set { revoked, granted })
+    }
+
     /// Share `library` with live pair `peer`, by `granted_by`. A library
     /// shared already keeps its grant: the live grant, new or not; `None`
     /// when `peer` is not a live pair.
@@ -229,6 +316,54 @@ mod tests {
 
     fn libraries(grants: &[GrantRecord]) -> Vec<String> {
         grants.iter().map(|g| g.library.to_string()).collect()
+    }
+
+    /// A library's pairs set in one go: a pair not live refuses the
+    /// whole change before any grant moves; otherwise the pairs left out
+    /// lose theirs and the ones named get one, a kept one kept.
+    #[tokio::test]
+    async fn a_library_s_pairs_are_set_together_or_not_at_all() {
+        let (store, peer) = paired("fed-grant-set").await;
+        let library: spoolframe_types::LibraryId = "plex:1".parse().unwrap();
+        let gone = PeerId::from("no-such".to_owned());
+        let set = store
+            .set_library_grants(&library, std::slice::from_ref(&peer), "alice")
+            .await
+            .unwrap();
+        let LibraryGrants::Set { revoked, granted } = set else {
+            panic!("{set:?}");
+        };
+        assert!(revoked.is_empty());
+        assert_eq!(libraries(&granted), ["plex:1"]);
+        let refused = store
+            .set_library_grants(&library, std::slice::from_ref(&gone), "alice")
+            .await
+            .unwrap();
+        assert_eq!(refused, LibraryGrants::NotLive(gone));
+        assert_eq!(
+            libraries(&store.live_grants(&peer).await.unwrap()),
+            ["plex:1"]
+        );
+        let again = store
+            .set_library_grants(&library, std::slice::from_ref(&peer), "alice")
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            LibraryGrants::Set {
+                revoked: vec![],
+                granted: vec![]
+            }
+        );
+        let none = store
+            .set_library_grants(&library, &[], "alice")
+            .await
+            .unwrap();
+        let LibraryGrants::Set { revoked, .. } = none else {
+            panic!("{none:?}");
+        };
+        assert_eq!(libraries(&revoked), ["plex:1"]);
+        assert!(store.live_grants(&peer).await.unwrap().is_empty());
     }
 
     #[tokio::test]

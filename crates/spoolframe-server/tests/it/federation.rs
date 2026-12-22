@@ -2076,6 +2076,50 @@ mod admin {
         sb.server.stop().await;
     }
 
+    /// A sharing change naming a pair that is not live is refused, and no
+    /// grant changes.
+    #[tokio::test]
+    async fn a_source_s_sharing_naming_a_pair_not_here_changes_no_grant() {
+        use spoolframe_admin_api::SourceSharingChange;
+        let (live, _pms) = one_source("fed-source-sharing-stale-catalog").await;
+        let sa = Site::start_on(
+            "fed-source-sharing-stale-sa",
+            "Alice's server",
+            "alice",
+            true,
+            Some(live),
+        )
+        .await;
+        let sb = Site::start("fed-source-sharing-stale-sb", "Bob's server", "bob", true).await;
+        pair(&sa, &sb).await;
+        let peer = sa.peers().await.remove(0).id;
+        let to = |pairs: Vec<String>| SourceSharingChange {
+            everyone: true,
+            people: vec![],
+            pairs: Some(pairs),
+        };
+        sa.admin
+            .source_sharing_set("plex:1".into(), to(vec![peer.clone()]))
+            .await
+            .unwrap();
+        let refused = sa
+            .admin
+            .source_sharing_set("plex:1".into(), to(vec!["no-such".into()]))
+            .await
+            .unwrap_err();
+        assert_eq!(code(refused), error_code::NO_SUCH_PEER);
+        let grants = sa.admin.peer_grant_list(peer).await.unwrap();
+        assert_eq!(
+            grants
+                .iter()
+                .map(|g| g.library.as_str())
+                .collect::<Vec<_>>(),
+            ["plex:1"]
+        );
+        sa.server.stop().await;
+        sb.server.stop().await;
+    }
+
     /// What changes a pair needs an admin who signed in recently; a
     /// consumer is told no; listing and a refresh need no recency.
     #[tokio::test]

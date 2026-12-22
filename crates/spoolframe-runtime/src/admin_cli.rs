@@ -13,7 +13,11 @@ use crate::files::run_blocking;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use jsonrpsee::core::ClientError;
-use jsonrpsee::ws_client::{HeaderMap, WsClient, WsClientBuilder};
+use jsonrpsee::ws_client::{HeaderMap, RpcService, RpcServiceBuilder, WsClientBuilder};
+
+/// The CLI's client of the admin API: without jsonrpsee's RPC logger
+/// (see [`connect`]).
+pub(crate) type WsClient = jsonrpsee::ws_client::WsClient<RpcService>;
 use spoolframe_admin_api::{
     AdminApiClient, Credentials, FederationApiClient, InviteKind, LibraryEntry, MeApiClient,
     NewInvite, NewUser, PlexPinState, Role, SetupRequest, SourceSharing, SourceSharingChange,
@@ -682,8 +686,10 @@ fn url(listen: SocketAddr) -> String {
     format!("ws://{}", SocketAddr::new(ip, listen.port()))
 }
 
-async fn connect(listen: SocketAddr, token: Option<&str>) -> Result<WsClient> {
-    let mut builder = WsClientBuilder::default();
+/// A client of the admin API, as `token`'s holder when given. Without
+/// jsonrpsee's default RPC logger: what a call carries is not the log's.
+pub(crate) async fn connect(listen: SocketAddr, token: Option<&str>) -> Result<WsClient> {
+    let mut builder = WsClientBuilder::default().set_rpc_middleware(RpcServiceBuilder::new());
     if let Some(token) = token {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse()?);

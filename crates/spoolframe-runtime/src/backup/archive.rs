@@ -1251,6 +1251,29 @@ mod tests {
         assert!(!left.exists());
     }
 
+    /// The backups' directory made a link to one of the operator's: a
+    /// start leaves what is there as it is.
+    #[tokio::test]
+    async fn a_linked_backups_directory_is_left_alone() {
+        let (_tmp, dir) = ran("spoolframe-backup-linked").await;
+        let theirs = dir.join("elsewhere");
+        fs::create_dir_all(theirs.join(format!("{WORK_PREFIX}kept"))).unwrap();
+        fs::write(theirs.join("sentinel"), b"mine").unwrap();
+        fs::write(
+            theirs.join(format!("{WORK_PREFIX}kept")).join(DB_FILE),
+            b"mine too",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&theirs, dir.join("cache").join(BACKUPS_DIR)).unwrap();
+        super::super::Backups::new(&dir, KdfParams::TEST).unwrap();
+        assert_eq!(fs::read(theirs.join("sentinel")).unwrap(), b"mine");
+        assert_eq!(
+            fs::read(theirs.join(format!("{WORK_PREFIX}kept")).join(DB_FILE)).unwrap(),
+            b"mine too"
+        );
+    }
+
     #[test]
     fn a_file_name_says_the_server_and_the_date() {
         assert_eq!(

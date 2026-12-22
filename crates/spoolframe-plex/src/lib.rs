@@ -116,6 +116,10 @@ pub struct PlexCatalog {
     /// one. An item in another is [`CatalogError::NotServed`], and left
     /// out of listings, search and recently added.
     sections: Option<Arc<HashSet<String>>>,
+    /// Sections never served, whatever `sections` says (P9-12): what a
+    /// person may not see of a server that serves every section. With
+    /// any, an item whose section Plex does not say is not served.
+    hidden: Option<Arc<HashSet<String>>>,
     /// Every request to this PMS, from this catalog and the views of it
     /// made from it (P3-14).
     stats: Arc<RequestStats>,
@@ -200,6 +204,7 @@ impl fmt::Debug for PlexCatalog {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("paths", &self.paths)
             .field("sections", &self.sections)
+            .field("hidden", &self.hidden)
             .finish_non_exhaustive()
     }
 }
@@ -276,6 +281,7 @@ impl PlexCatalog {
             token,
             paths: PathMap::default(),
             sections: None,
+            hidden: None,
             stats: Arc::default(),
             sorting: Arc::default(),
             facets: Arc::new(tokio::sync::Semaphore::new(browse::FACETS_AT_ONCE)),
@@ -397,6 +403,7 @@ impl PlexCatalog {
             hosts: self.hosts,
             paths,
             sections: self.sections.clone(),
+            hidden: self.hidden.clone(),
             stats: self.stats.clone(),
             sorting: self.sorting.clone(),
             facets: self.facets.clone(),
@@ -422,12 +429,28 @@ impl PlexCatalog {
         }
     }
 
+    /// The same PMS, token and path mappings, serving none of the
+    /// sections with these keys, as well as no section it did not serve
+    /// before: a view narrowed to what a person may see (P9-12) of a
+    /// server that serves every section.
+    pub fn serving_except(&self, hidden: HashSet<String>) -> Self {
+        let hidden = match &self.hidden {
+            Some(already) => already.union(&hidden).cloned().collect(),
+            None => hidden,
+        };
+        Self {
+            hidden: Some(Arc::new(hidden)),
+            ..self.trying_paths(self.paths.clone())
+        }
+    }
+
     /// The same PMS with every section: what an admin chooses libraries
     /// from, and what the watch sync reads (PX-04 syncs the account's whole
     /// state).
     pub fn unrestricted(&self) -> Self {
         Self {
             sections: None,
+            hidden: None,
             ..self.trying_paths(self.paths.clone())
         }
     }
@@ -435,11 +458,17 @@ impl PlexCatalog {
     /// Whether the section with key `section` is served. An item whose
     /// section Plex does not say is served only by an unrestricted catalog.
     fn serves(&self, section: Option<&SectionKey>) -> bool {
-        match (&self.sections, section) {
+        let listed = match (&self.sections, section) {
             (None, _) => true,
             (Some(served), Some(key)) => served.contains(&key.0),
             (Some(_), None) => false,
-        }
+        };
+        listed
+            && match (&self.hidden, section) {
+                (None, _) => true,
+                (Some(hidden), Some(key)) => !hidden.contains(&key.0),
+                (Some(_), None) => false,
+            }
     }
 
     /// The same PMS, every section, as the account `token` signs in
@@ -946,9 +975,9 @@ impl PlexCatalog {
         // `/library/recentlyAdded` groups new episodes into their seasons,
         // which a section's own listing does not: so it is asked for more
         // and filtered here, rather than asked per section.
-        let window = match self.sections {
-            None => limit,
-            Some(_) => limit.saturating_mul(RECENT_WINDOW),
+        let window = match (&self.sections, &self.hidden) {
+            (None, None) => limit,
+            _ => limit.saturating_mul(RECENT_WINDOW),
         };
         let mut call = Call::get("/library/recentlyAdded").with_guids();
         call.headers = vec![

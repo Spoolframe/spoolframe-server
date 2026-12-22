@@ -22,7 +22,8 @@ use crate::clock::Clock;
 use crate::device_sign_in::{Claim, DeviceSignIns, Handover, Redeeming};
 use crate::refusals::Refusals;
 use crate::store::sessions::{
-    ApiSessionUser, PasswordSessionError, SessionBinding, SessionOwner, SessionUser, SignedInWith,
+    ApiSessionUser, ApprovedSession, NewSessionError, PasswordSessionError, SessionBinding,
+    SessionOwner, SessionUser, SignedInWith,
 };
 use crate::store::trust::{Resumed, TrustedProfile};
 use crate::store::users::{LocalUserId, PasswordLogin, normalize_username};
@@ -927,10 +928,13 @@ impl Auth {
     }
 
     /// Open a session on the device `claim` names, as `user`, who approved
-    /// it from a session of their own (P3-07): that session is the proof,
-    /// and hand it to the device. The caller must require recent
-    /// authentication before claiming the code: the approved session
-    /// receives a fresh authentication timestamp.
+    /// it from a session of their own (P3-07), whose token hash is
+    /// `approver`: that session is the proof, and hand it to the device.
+    /// The caller must require recent authentication before claiming the
+    /// code: the approved session receives a fresh authentication
+    /// timestamp. The approver's session must still be live when the
+    /// device's is written: one that ended leaves the sign-in
+    /// [`Approval::Expired`], with nothing made.
     ///
     /// The device is trusted for `user` (P4-01) only if it asked to be
     /// and the approver's `remember` agrees: the approver decides, and
@@ -948,14 +952,15 @@ impl Auth {
     pub async fn approve_device(
         &self,
         user: LocalUserId,
+        approver: &str,
         claim: &Claim,
         remember: bool,
-        approver_signed_in_with: Option<SignedInWith>,
     ) -> Result<Approval, StoreError> {
         let auth = self.clone();
+        let approver = approver.to_owned();
         let claim = claim.clone();
         let approving = tokio::spawn(async move {
-            auth.approve_device_to_the_end(user, &claim, remember, approver_signed_in_with)
+            auth.approve_device_to_the_end(user, &approver, &claim, remember)
                 .await
         });
         match approving.await {
@@ -975,66 +980,62 @@ impl Auth {
     /// the device's next wait.
     pub async fn redeem_offer(&self, redeeming: &Redeeming) -> Result<Approval, StoreError> {
         let Redeeming { claim, grant } = redeeming;
-        // Failed or gone, the device stops waiting.
-        let live = match self.store.session_owner(&grant.offered_by).await {
-            Ok(owner) => owner.is_some_and(|owner| owner.live),
-            Err(e) => {
-                let _ = self.sign_ins.fulfil(&claim.request, None);
-                return Err(e);
-            }
-        };
-        if !live {
-            let _ = self.sign_ins.fulfil(&claim.request, None);
-            return Ok(Approval::Expired);
-        }
-        self.approve_device(grant.user, claim, grant.remember, grant.signed_in_with)
+        self.approve_device(grant.user, &grant.offered_by, claim, grant.remember)
             .await
     }
 
     async fn approve_device_to_the_end(
         &self,
         user: LocalUserId,
+        approver: &str,
         claim: &Claim,
         remember: bool,
-        approver_signed_in_with: Option<SignedInWith>,
     ) -> Result<Approval, StoreError> {
         let binding = SessionBinding::Endpoint {
             endpoint_id: claim.endpoint,
             device_name: claim.device_name.clone(),
             platform: claim.platform,
         };
-        // The device's session rests on whatever the approver's does: a
-        // password reset that ends the approver's ends it too.
-        let token = match self
-            .open_session(user, &binding, approver_signed_in_with)
-            .await
-        {
-            Ok(token) => token,
+        #[cfg(any(test, feature = "test-support"))]
+        self.holds.device_approved.here().await;
+        let made = async {
+            let (token, expires_at) = self.new_session(&binding)?;
+            // The device's session, and any trust, rest on the
+            // approver's session, which the store checks as it writes
+            // them.
+            let made = self
+                .store
+                .create_approved_session(
+                    &token.hash(),
+                    approver,
+                    user,
+                    &binding,
+                    expires_at,
+                    claim.remember && remember,
+                )
+                .await?;
+            Ok::<_, StoreError>((token, made))
+        }
+        .await;
+        let (token, was, remembered) = match made {
+            Ok((
+                token,
+                ApprovedSession::Made {
+                    was_trusted,
+                    remembered,
+                },
+            )) => (token, was_trusted, remembered),
+            Ok((_, ApprovedSession::ApproverGone)) => {
+                let _ = self.sign_ins.fulfil(&claim.request, None);
+                return Ok(Approval::Expired);
+            }
             Err(e) => {
-                // Failed or already gone, the device stops waiting.
+                // Failed, the device stops waiting.
                 let _ = self.sign_ins.fulfil(&claim.request, None);
                 return Err(e);
             }
         };
         let hash = token.hash();
-        let made = async {
-            let was = self.store.device_trusted(user, &claim.endpoint).await?;
-            let remembered = if claim.remember && remember {
-                self.store.remember_session_device(&hash).await?
-            } else {
-                was
-            };
-            Ok::<_, StoreError>((was, remembered))
-        }
-        .await;
-        let (was, remembered) = match made {
-            Ok(made) => made,
-            Err(e) => {
-                let _ = self.sign_ins.fulfil(&claim.request, None);
-                self.store.discard_unheld_session(&hash).await?;
-                return Err(e);
-            }
-        };
         if self
             .sign_ins
             .fulfil(&claim.request, Some(Handover { token, remembered }))
@@ -1060,8 +1061,8 @@ impl Auth {
         user: LocalUserId,
         binding: &SessionBinding,
         signed_in_with: Option<SignedInWith>,
-    ) -> Result<SessionToken, StoreError> {
-        let (token, expires_at) = self.new_session(binding)?;
+    ) -> Result<SessionToken, NewSessionError> {
+        let (token, expires_at) = self.new_session(binding).map_err(StoreError::from)?;
         self.store
             .create_session(&token.hash(), user, binding, expires_at, signed_in_with)
             .await?;
@@ -1464,7 +1465,7 @@ impl Auth {
         &self,
         user: LocalUserId,
         signed_in_with: SignedInWith,
-    ) -> Result<SessionToken, StoreError> {
+    ) -> Result<SessionToken, NewSessionError> {
         self.open_session(user, &SessionBinding::Api, Some(signed_in_with))
             .await
     }
@@ -1545,8 +1546,8 @@ impl Auth {
         endpoint_id: &spoolframe_protocol::EndpointKey,
         device_name: Option<&str>,
         platform: spoolframe_types::Platform,
-    ) -> Result<SessionToken, StoreError> {
-        let token = crate::auth::new_session_token()?;
+    ) -> Result<SessionToken, NewSessionError> {
+        let token = crate::auth::new_session_token().map_err(StoreError::from)?;
         self.store
             .create_portable_session(
                 &token.hash(),
@@ -1569,8 +1570,8 @@ impl Auth {
         user: LocalUserId,
         binding: &SessionBinding,
         credential: &crate::store::grants::CredentialBinding,
-    ) -> Result<SessionToken, StoreError> {
-        let token = crate::auth::new_session_token()?;
+    ) -> Result<SessionToken, NewSessionError> {
+        let token = crate::auth::new_session_token().map_err(StoreError::from)?;
         self.store
             .create_credential_session(
                 &token.hash(),

@@ -176,6 +176,16 @@ fn internal(e: impl std::fmt::Display) -> SessionError {
     SessionError::Internal(e.to_string())
 }
 
+/// A session not opened: [`SessionError::InvalidCredentials`] when what
+/// the sign-in rested on went while it was checked (the account disabled,
+/// a tie or a grant taken away), as the check itself refuses it.
+fn not_opened(e: crate::store::sessions::NewSessionError) -> SessionError {
+    match e {
+        crate::store::sessions::NewSessionError::Withdrawn => SessionError::InvalidCredentials,
+        crate::store::sessions::NewSessionError::Store(e) => internal(e),
+    }
+}
+
 /// What the session service keeps beside [`Services`]: this server as a
 /// device meets it (its endpoint id, name and addresses), and the
 /// ceremonies begun on it and not yet finished. Every handler on the

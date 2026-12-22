@@ -14,7 +14,7 @@ use spoolframe_types::{Library, LibraryId, MediaId, Namespace};
 use super::Federation;
 use crate::store::StoreError;
 use crate::store::federation::PeerId;
-use crate::store::federation_grants::GrantRecord;
+use crate::store::federation_grants::{GrantRecord, LibraryGrants};
 
 /// Why libraries were not shared.
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +114,51 @@ impl Federation {
         }
         self.tell_shares_changed(peer).await;
         Ok(grants)
+    }
+
+    /// Share `library` with exactly the live pairs `peers`, as admin `by`,
+    /// in one store transaction ([`Store::set_library_grants`]): every
+    /// pair checked live, and the library one this server serves when it
+    /// is shared with any, before any grant changes. What hangs on each
+    /// grant revoked ends, and each pair whose grants changed is told.
+    ///
+    /// [`Store::set_library_grants`]: crate::store::Store::set_library_grants
+    pub async fn set_shared_with(
+        &self,
+        library: &LibraryId,
+        peers: &[PeerId],
+        by: &str,
+    ) -> Result<(), ShareError> {
+        if !peers.is_empty() && !self.shareable().await?.iter().any(|l| l.id == *library) {
+            return Err(ShareError::NoSuchLibrary(library.to_string()));
+        }
+        let (revoked, granted) = match self.store().set_library_grants(library, peers, by).await? {
+            LibraryGrants::Set { revoked, granted } => (revoked, granted),
+            LibraryGrants::NotLive(peer) => return Err(ShareError::NoSuchPeer(peer)),
+        };
+        for grant in &revoked {
+            tracing::info!(
+                peer = %grant.peer,
+                library = %library,
+                by,
+                "a library is no longer shared with a paired server"
+            );
+            self.grant_revoked(grant).await?;
+        }
+        for grant in &granted {
+            tracing::info!(
+                peer = %grant.peer,
+                library = %library,
+                by,
+                "a library is shared with a paired server"
+            );
+        }
+        let told: std::collections::BTreeSet<&PeerId> =
+            revoked.iter().chain(&granted).map(|g| &g.peer).collect();
+        for peer in told {
+            self.tell_shares_changed(peer).await;
+        }
+        Ok(())
     }
 
     /// Tell live pair `peer` that what this server shares with it changed,

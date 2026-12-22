@@ -925,10 +925,25 @@ impl OtlpConfig {
 
 /// `telemetry.otlp.headers` as written: a table, or the string it was
 /// before. The string is not kept: it may carry a key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OtlpHeaders {
     Table(HashMap<String, String>),
     Text,
+}
+
+/// With each header's name and not its value, which may be a key: a
+/// config printed whole prints this.
+impl std::fmt::Debug for OtlpHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Table(table) => {
+                let mut names: Vec<&String> = table.keys().collect();
+                names.sort();
+                f.debug_tuple("Table").field(&names).finish()
+            }
+            Self::Text => f.write_str("Text"),
+        }
+    }
 }
 
 fn otlp_headers(
@@ -3915,6 +3930,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(grpc.protocol, crate::telemetry::Protocol::Grpc);
+    }
+
+    /// The config printed whole, as a debug line would: the headers'
+    /// names, never their values; and so the settings made of it.
+    #[test]
+    fn a_printed_config_holds_no_otlp_header_value() {
+        let config = plex(
+            r#"telemetry { otlp { endpoint = "http://alloy:4317";
+               headers { authorization = "Bearer s3cr3t"; x-scope-orgid = "home"; } } }"#,
+        )
+        .unwrap();
+        let printed = format!("{config:?}");
+        assert!(printed.contains("authorization"), "{printed}");
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        let settings = format!("{:?}", config.telemetry.otlp.settings().unwrap());
+        assert!(settings.contains("authorization"), "{settings}");
+        assert!(!settings.contains("s3cr3t"), "{settings}");
     }
 
     #[test]

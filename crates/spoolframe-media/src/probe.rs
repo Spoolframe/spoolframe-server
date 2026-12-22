@@ -791,12 +791,23 @@ impl Prober {
 async fn read_index(path: &Path) -> Result<keyframe_index::Indexed, String> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::OpenOptionsExt as _;
         // Unbuffered: the reader asks for what it reads, a header or a
-        // whole element, and seeks between.
+        // whole element, and seeks between. Opened non-blocking and taken
+        // only if a regular file, as the sandbox opens a tool's input; a
+        // regular file's reads do not heed the flag.
         #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
-        let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
         #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
+        let len = meta.len();
         keyframe_index::read(&mut file, len).map_err(|e| e.to_string())
     })
     .await
@@ -879,8 +890,36 @@ async fn stamp(path: &Path) -> Result<Stamp, ProbeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lru, first_time_ms, keyframe_times};
+    use super::{Lru, first_time_ms, keyframe_times, read_index};
     use std::path::{Path, PathBuf};
+
+    /// Only a regular file has an index: a FIFO's is refused, at once.
+    #[tokio::test]
+    async fn only_a_regular_file_has_an_index() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-probe-fifo").await;
+        let path = tmp.as_ref().join("Film.mkv");
+        let fifo =
+            std::ffi::CString::new(path.clone().into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read_index(&path)).await;
+        if read.is_err() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Let the open go, so the runtime can shut down.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test code, never blocks: a reader waits"
+            )]
+            let _writer = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+        }
+        let err = read
+            .expect("the read returns")
+            .expect_err("a FIFO has no index");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 
     /// A dub muxed 6.2 s in (Saw, 2004); one before 0 is at 0.
     #[test]

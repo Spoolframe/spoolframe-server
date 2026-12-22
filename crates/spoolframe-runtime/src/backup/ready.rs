@@ -61,6 +61,10 @@ struct Ready {
 
 /// `dir`, in `cache`, made private if missing and emptied of all but the
 /// work directories a running backup holds ([`archive::WorkDir::held`]).
+///
+/// Not when `dir` is a symbolic link: only a directory of the server's
+/// own is cleared, and a warning says this one is not. Nothing in it is
+/// followed either.
 #[expect(
     clippy::disallowed_methods,
     reason = "blocking by design: called only from this module's blocking functions"
@@ -71,6 +75,14 @@ fn clear_abandoned(cache: &Path, dir: &Path) -> std::io::Result<()> {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
+    }
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        tracing::warn!(
+            path = %dir.display(),
+            "the backups' directory is a symbolic link: nothing in it is removed at start, \
+             so backups cut off part way are not cleared; make it a directory of its own"
+        );
+        return Ok(());
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;

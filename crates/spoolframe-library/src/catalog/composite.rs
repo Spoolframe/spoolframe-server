@@ -259,11 +259,11 @@ impl Composite {
     /// a person who may not see them is served (P9-12). Each server serves
     /// only its sections still listed, so an item, an image, a search hit
     /// or a recently added item of a hidden source is not served either.
-    /// While libraries are not chosen (`configured` is `None`) every
-    /// library is everyone's, and this is the same catalog.
+    /// While libraries are not chosen (`configured` is `None`) the first
+    /// server serves every section but the hidden ones.
     pub fn without(&self, hidden: &BTreeSet<LibraryId>) -> Self {
         let Some(libraries) = &self.libraries else {
-            return self.clone();
+            return self.first_without(hidden);
         };
         let kept: Vec<Served> = libraries
             .iter()
@@ -288,6 +288,38 @@ impl Composite {
         Self {
             servers,
             libraries: Some(kept),
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::without`] while libraries are not chosen: the first
+    /// server's sections in `hidden` are not served. The other servers
+    /// serve none then.
+    fn first_without(&self, hidden: &BTreeSet<LibraryId>) -> Self {
+        let sections: std::collections::HashSet<String> = hidden
+            .iter()
+            .filter(|id| id.namespace() == Namespace::Plex)
+            .filter_map(|id| match ids::library_local(id) {
+                (FIRST_PLEX_SERVER, local) => Some(local.key().to_owned()),
+                _ => None,
+            })
+            .collect();
+        if sections.is_empty() {
+            return self.clone();
+        }
+        let servers = self
+            .servers
+            .iter()
+            .map(|source| match source.id.as_str() {
+                FIRST_PLEX_SERVER => PlexSource {
+                    catalog: Arc::new(source.catalog.serving_except(sections.clone())),
+                    ..source.clone()
+                },
+                _ => source.clone(),
+            })
+            .collect();
+        Self {
+            servers,
             ..self.clone()
         }
     }

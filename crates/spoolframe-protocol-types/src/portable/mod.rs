@@ -801,9 +801,11 @@ impl PortableIdentityState {
     }
 
     /// Whether `other` says the same as this: the same signed bytes and
-    /// signature, whatever order its lists are in.
+    /// signature, whatever order its lists are in. A security key's
+    /// signature is compared in its canonical form, as [`Self::digest`]
+    /// hashes it.
     pub fn same_as(&self, other: &PortableIdentityState) -> bool {
-        self.signature == other.signature
+        self.signature.canonical() == other.signature.canonical()
             && self.signer() == other.signer()
             && self.signed_message() == other.signed_message()
     }
@@ -812,10 +814,12 @@ impl PortableIdentityState {
     /// wire's codec) writes it: one value for one state, whatever order
     /// its lists are in. Two states of one revision are ordered by it, the
     /// lower first ([`newest_first`]), so every verifier picks the same
-    /// one as the newest.
+    /// one as the newest. A security key's signature is hashed in its
+    /// canonical form (PROTOCOL.md, "Rival states"), so every verifier
+    /// hashes one state alike.
     pub fn digest(&self) -> [u8; 32] {
         let mut signature = Vec::new();
-        ciborium::into_writer(&self.signature, &mut signature)
+        ciborium::into_writer(&*self.signature.canonical(), &mut signature)
             .expect("a signature always serializes");
         let mut digest = blake3::Hasher::new();
         digest.update(&self.signed_message());

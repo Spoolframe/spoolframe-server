@@ -25,7 +25,7 @@ use crate::encode::job::Jobs;
 use crate::files::run_blocking;
 use crate::identity;
 use crate::index_ahead::IndexAhead;
-use crate::logs::{self, LogRing, RingLayer};
+use crate::logs::{self, LogRing};
 use crate::media_sandbox::{Check, SandboxState};
 use crate::metrics::Metrics;
 use crate::network::{Server, ServerName, Services};
@@ -59,7 +59,6 @@ use spoolframe_media::ocr::Ocr;
 use spoolframe_media::sandbox::{self, NotShown, Sandbox, Tool};
 use spoolframe_plex::{Failures, LibraryPaths, Scope};
 use spoolframe_types::MediaId;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -284,18 +283,11 @@ async fn relay(
 /// Run what `opts` say. `Some` when the server stopped to restart, and
 /// how it is to start again.
 pub async fn serve(mut opts: Options, hardened: harden::Filter) -> Result<Option<RestartMode>> {
-    let level = match opts.verbose {
-        0 => "info",
-        1 => "debug",
-        _ => "trace",
-    };
-    // SPOOLFRAME_LOG overrides the level with a full filter
-    // expression, e.g. `SPOOLFRAME_LOG=spoolframe_server=trace`; its
-    // `spoolframe_server` directives reach the crates the server's
-    // modules move to as well (RFC-016).
-    let filter = std::env::var("SPOOLFRAME_LOG")
-        .map(|filter| EnvFilter::new(logs::split_targets(&filter)))
-        .unwrap_or_else(|_| EnvFilter::new(logs::default_filter(level)));
+    // SPOOLFRAME_LOG overrides `-v` with a full filter expression.
+    let filter = logs::filter(
+        opts.verbose,
+        std::env::var("SPOOLFRAME_LOG").ok().as_deref(),
+    );
     // Logs go to stderr: stdout is the output of `id`, `media probe` and
     // `plex check-paths`, and must stay parseable.
     // And into memory for the web UI's Logs page (P3-14): the same lines,
@@ -312,21 +304,21 @@ pub async fn serve(mut opts: Options, hardened: harden::Filter) -> Result<Option
     // Spans go to the export's tracer, swapped as the setting changes,
     // through a layer that stays: one in the slot cannot be downcast to.
     let tracer = telemetry::Tracer::default();
-    tracing_subscriber::registry()
-        .with(otlp)
-        .with(telemetry::spans_layer(&tracer))
-        .with(filter)
-        .with(logs::text_layer(
-            // From a thread of its own: a task that logs never waits on
-            // stderr (review R3-7). main flushes it before it ends.
-            logs::stderr(),
-            logs::colours(
-                std::io::stderr().is_terminal(),
-                std::env::var_os("NO_COLOR").as_deref(),
-            ),
-        ))
-        .with(RingLayer(ring.clone()))
-        .init();
+    logs::subscriber(
+        tracing_subscriber::registry()
+            .with(otlp)
+            .with(telemetry::spans_layer(&tracer)),
+        filter,
+        // From a thread of its own: a task that logs never waits on
+        // stderr (review R3-7). main flushes it before it ends.
+        logs::stderr(),
+        logs::colours(
+            std::io::stderr().is_terminal(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        ),
+        ring.clone(),
+    )
+    .init();
     log_hardened(&hardened);
 
     if let Some(options::Command::ConfigDefaults) = opts.command {
@@ -2151,6 +2143,8 @@ fn examples(out: &mut String, what: &str, failures: &Failures) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::RingLayer;
+    use tracing_subscriber::EnvFilter;
 
     /// A second signal ends the process with every blocking thread busy,
     /// as with a stalled mount: what it does before the exit takes none.

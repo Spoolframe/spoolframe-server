@@ -51,4 +51,7 @@ pub(crate) struct Holds {
     /// A PIN check once the PIN is verified, before it is answered: where
     /// a switch of profiles on the connection races an unlock.
     pub(crate) pin_checked: Hold,
+    /// A device's sign-in once its approval is authorised (a code claimed,
+    /// an offer redeemed), before its session is written.
+    pub(crate) device_approved: Hold,
 }

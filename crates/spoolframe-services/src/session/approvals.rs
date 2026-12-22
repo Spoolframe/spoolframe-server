@@ -90,7 +90,7 @@ impl SessionService<'_> {
                 }
             };
             match auth
-                .approve_device(user.user, &claim, remember, user.signed_in_with)
+                .approve_device(user.user, &hashed(caller), &claim, remember)
                 .await
             {
                 Ok(Approval::SignedIn) => {
@@ -148,7 +148,6 @@ impl SessionService<'_> {
                 Grant {
                     user: user.user,
                     remember,
-                    signed_in_with: user.signed_in_with,
                     offered_by: hashed(caller),
                 },
             );

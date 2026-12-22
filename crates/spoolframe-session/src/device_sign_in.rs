@@ -34,7 +34,6 @@ use spoolframe_types::Platform;
 use tokio::sync::watch;
 
 use crate::auth::SessionToken;
-use crate::store::sessions::SignedInWith;
 use crate::store::users::LocalUserId;
 
 /// How long a code can be approved.
@@ -267,9 +266,6 @@ pub struct Grant {
     /// The device is trusted for `user` once it signs in: the approver's
     /// choice.
     pub remember: bool,
-    /// How the offering session signed in: the device's session rests
-    /// on it, as an approved one does.
-    pub signed_in_with: Option<SignedInWith>,
     /// The offering session's token hash: the offer holds only while that
     /// session does.
     pub offered_by: String,
@@ -813,7 +809,6 @@ mod tests {
         Grant {
             user: LocalUserId::generate(),
             remember: true,
-            signed_in_with: Some(SignedInWith::Password),
             offered_by: "hash".into(),
         }
     }

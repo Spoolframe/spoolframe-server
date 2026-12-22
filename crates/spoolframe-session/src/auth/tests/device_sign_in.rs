@@ -19,6 +19,8 @@ struct Approvals {
     auth: Auth,
     clock: Clock,
     alice: LocalUserId,
+    /// The token hash of alice's session on her phone, which approves.
+    phone: String,
     _dir: spoolframe_test_dir::TestDir,
 }
 
@@ -33,10 +35,25 @@ async fn approvals(test: &str) -> Approvals {
         .add_user("alice", None, "phc", Role::Consumer)
         .await
         .unwrap();
+    let auth = Auth::new(store);
+    let phone = auth
+        .open_session(
+            alice,
+            &SessionBinding::Endpoint {
+                endpoint_id: crate::test_keys::test_key("phone"),
+                device_name: Some("Phone".into()),
+                platform: Platform::Ios,
+            },
+            Some(SignedInWith::Password),
+        )
+        .await
+        .unwrap()
+        .hash();
     Approvals {
-        auth: Auth::new(store),
+        auth,
         clock,
         alice,
+        phone,
         _dir: dir,
     }
 }
@@ -70,7 +87,7 @@ impl Approvals {
             .ok()?;
         Some(
             self.auth
-                .approve_device(self.alice, &claim, false, None)
+                .approve_device(self.alice, &self.phone, &claim, false)
                 .await
                 .unwrap(),
         )
@@ -234,7 +251,7 @@ async fn an_approval_outrun_by_the_code_leaves_no_session() {
     assert_eq!(a.wait(&started.request, "tv").await, Outcome::Expired);
     assert_eq!(
         a.auth
-            .approve_device(a.alice, &claim, false, None)
+            .approve_device(a.alice, &a.phone, &claim, false)
             .await
             .unwrap(),
         Approval::Expired
@@ -260,7 +277,7 @@ async fn an_approval_dropped_part_way_still_hands_the_session_over() {
     // poll exactly: a zero timeout also polls the timer, which may still be
     // pending (it rounds up to the next millisecond), and the await then
     // yields and lets the approval finish before it is dropped.
-    let mut approving = Box::pin(a.auth.approve_device(a.alice, &claim, false, None));
+    let mut approving = Box::pin(a.auth.approve_device(a.alice, &a.phone, &claim, false));
     let first =
         std::future::poll_fn(|cx| std::task::Poll::Ready(approving.as_mut().poll(cx))).await;
     assert!(first.is_pending());
@@ -271,4 +288,130 @@ async fn an_approval_dropped_part_way_still_hands_the_session_over() {
         .unwrap();
     assert!(matches!(told, Outcome::Approved(_)), "{told:?}");
     assert_eq!(a.sessions_on_tv().await, 1);
+}
+
+impl Approvals {
+    /// The TV begins a sign-in that asks to be remembered.
+    fn tv_begins_remembered(&self) -> Started {
+        self.auth
+            .sign_ins()
+            .begin(Waiting {
+                address: None,
+                endpoint: crate::test_keys::test_key("tv"),
+                device_name: Some("Living room TV".into()),
+                client_name: "test".into(),
+                platform: Platform::Tvos,
+                requested_at: self.auth.store().now(),
+                remember: true,
+            })
+            .unwrap()
+            .expect("room for a sign-in")
+    }
+
+    /// An admin resets alice's password, which ends her phone's session.
+    async fn password_reset(&self) {
+        self.auth
+            .store()
+            .reset_password("alice", "new-phc", self.auth.store().now() + 3600)
+            .await
+            .unwrap();
+    }
+
+    async fn tv_trusted(&self) -> bool {
+        self.auth
+            .store()
+            .device_trusted(self.alice, &crate::test_keys::test_key("tv"))
+            .await
+            .unwrap()
+    }
+}
+
+/// An approval whose approver's session has ended makes no session and
+/// no trust, and the TV is told it expired.
+#[tokio::test]
+async fn an_approval_from_an_ended_session_makes_nothing() {
+    let a = approvals("ended-approve").await;
+    let started = a.tv_begins_remembered();
+    // The approval request was authorised, and its code claimed.
+    let claim = a
+        .auth
+        .sign_ins()
+        .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
+        .unwrap();
+    a.password_reset().await;
+    assert_eq!(
+        a.auth
+            .approve_device(a.alice, &a.phone, &claim, true)
+            .await
+            .unwrap(),
+        Approval::Expired
+    );
+    assert_eq!(a.wait(&started.request, "tv").await, Outcome::Expired);
+    assert_eq!(a.sessions_on_tv().await, 0);
+    assert!(!a.tv_trusted().await);
+}
+
+/// As above, for an offer the phone made in advance whose session ends
+/// while it is redeemed: no session and no trust.
+#[tokio::test]
+async fn an_offer_whose_session_ends_while_redeemed_makes_nothing() {
+    let a = approvals("ended-offer").await;
+    let request = a
+        .auth
+        .sign_ins()
+        .offer(
+            Waiting {
+                address: None,
+                endpoint: crate::test_keys::test_key("tv"),
+                device_name: Some("Living room TV".into()),
+                client_name: String::new(),
+                platform: Platform::Tvos,
+                requested_at: a.auth.store().now(),
+                remember: true,
+            },
+            crate::device_sign_in::Grant {
+                user: a.alice,
+                remember: true,
+                offered_by: a.phone.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let Outcome::Offered(redeeming) = a.wait(&request, "tv").await else {
+        panic!("not offered");
+    };
+    let (reached, go) = a.auth.holds.device_approved.next();
+    let redeem = {
+        let auth = a.auth.clone();
+        tokio::spawn(async move { auth.redeem_offer(&redeeming).await })
+    };
+    reached.await.expect("the redemption reaches the hold");
+    a.password_reset().await;
+    go.send(()).unwrap();
+    assert_eq!(redeem.await.unwrap().unwrap(), Approval::Expired);
+    assert_eq!(a.wait(&request, "tv").await, Outcome::Expired);
+    assert_eq!(a.sessions_on_tv().await, 0);
+    assert!(!a.tv_trusted().await);
+}
+
+/// With the approver's session live, the same approval signs the TV in
+/// and remembers it: the check refuses only a session that ended.
+#[tokio::test]
+async fn an_approval_from_a_live_session_signs_in_and_remembers() {
+    let a = approvals("live-approve").await;
+    let started = a.tv_begins_remembered();
+    let claim = a
+        .auth
+        .sign_ins()
+        .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
+        .unwrap();
+    assert_eq!(
+        a.auth
+            .approve_device(a.alice, &a.phone, &claim, true)
+            .await
+            .unwrap(),
+        Approval::SignedIn
+    );
+    assert_eq!(a.sessions_on_tv().await, 1);
+    assert!(a.tv_trusted().await);
 }

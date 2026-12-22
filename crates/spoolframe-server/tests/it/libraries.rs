@@ -1302,11 +1302,169 @@ async fn a_source_narrowed_to_someone_not_here_is_not_added() {
     );
 }
 
-/// Review of P9-12: a source added narrowed is hidden from the others
-/// the moment the catalog first serves it, never shown to everyone
-/// until its sharing lands.
+/// The admin API over `file`, its first admin signed in, and a pair
+/// that has a live grant of each of `granted`, written in the store as
+/// any grant is.
+async fn with_grants(
+    test: &str,
+    file: &str,
+    granted: &[&str],
+) -> (
+    WsClient,
+    spoolframe_server::store::Store,
+    spoolframe_server::store::federation::PeerId,
+    spoolframe_test_dir::TestDir,
+) {
+    use spoolframe_server::store::federation::NewPeer;
+    let dir = crate::admin::state_dir(test).await;
+    let (addr, store) = crate::settings::serve_syncing(
+        dir.as_ref(),
+        file,
+        spoolframe_server::admin::Wizard::default(),
+        false,
+    )
+    .await;
+    let token = crate::admin::anonymous(addr)
+        .await
+        .setup(crate::admin::setup(
+            crate::admin::CODE,
+            "root",
+            "correct horse",
+        ))
+        .await
+        .unwrap()
+        .token;
+    let root = crate::admin::with_token(addr, &token).await;
+    let peer = store
+        .add_peer(
+            NewPeer {
+                server_id: &"pppppppppppppppp".parse().unwrap(),
+                endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([7; 32]),
+                display_name: "Bob's server",
+                addrs: &[],
+                relays: &[],
+            },
+            "root",
+        )
+        .await
+        .unwrap();
+    for library in granted {
+        store
+            .grant_library(&peer.id, &library.parse().unwrap(), "root")
+            .await
+            .unwrap();
+    }
+    (root, store, peer.id, dir)
+}
+
+/// The libraries pair `peer` has a live grant of, in `store`.
+async fn granted(
+    store: &spoolframe_server::store::Store,
+    peer: &spoolframe_server::store::federation::PeerId,
+) -> Vec<String> {
+    store
+        .live_grants(peer)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| g.library.to_string())
+        .collect()
+}
+
+/// A source removed, or its Plex server removed, is shared with no pair
+/// from then on, federation on or off.
 #[tokio::test]
-async fn a_narrowed_source_is_hidden_from_the_moment_it_is_served() {
+async fn removing_a_source_or_its_server_revokes_its_pairs_grants() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let cabin = pms("Cabin", &[(1, "movie", "Movies")], &[]).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; servers [ {{ id = "cabin"; url = "{}"; }} ] }}
+        libraries [
+            {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }},
+            {{ name = "Kids"; kind = "movies"; plex {{ server = "plex"; section = "2"; }} }},
+            {{ name = "Cabin"; kind = "movies"; plex {{ server = "cabin"; section = "1"; }} }},
+        ]
+        "#,
+        tower.uri(),
+        cabin.uri()
+    );
+    let (root, store, peer, _dir) = with_grants(
+        "source-remove-grants",
+        &file,
+        &["plex:1", "plex:2", "plex:cabin:1"],
+    )
+    .await;
+    root.library_remove("plex:2".into()).await.unwrap();
+    assert_eq!(granted(&store, &peer).await, ["plex:1", "plex:cabin:1"]);
+    root.plex_server_remove("cabin".into()).await.unwrap();
+    assert_eq!(granted(&store, &peer).await, ["plex:1"]);
+}
+
+/// A source added starts with the pairs the add names and no other,
+/// whatever grants of its id the store held already (one written by an
+/// earlier version, say), when the add names none or leaves pairs out.
+#[tokio::test]
+async fn an_added_source_starts_with_only_the_pairs_it_names() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; }}
+        libraries [ {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]
+        "#,
+        tower.uri()
+    );
+    let (root, store, peer, dir) =
+        with_grants("source-add-grants", &file, &["plex:1", "plex:2", "plex:4"]).await;
+    root.plex_server_set_paths(
+        "plex".into(),
+        files_here(dir.as_ref(), &["Bambi", "Baraka"]),
+    )
+    .await
+    .unwrap();
+    root.library_add("plex".into(), "2".into(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(granted(&store, &peer).await, ["plex:1", "plex:4"]);
+    let none = spoolframe_admin_api::SourceSharingChange {
+        everyone: true,
+        people: vec![],
+        pairs: Some(vec![]),
+    };
+    root.library_add("plex".into(), "4".into(), None, Some(none))
+        .await
+        .unwrap();
+    assert_eq!(granted(&store, &peer).await, ["plex:1"]);
+}
+
+/// A stand-in Plex answer held until the test lets it go: it says when
+/// a request reaches it, and answers once released. It runs on the mock
+/// server's own thread, which only it holds while it waits.
+struct Held {
+    body: serde_json::Value,
+    arrived: tokio::sync::mpsc::UnboundedSender<()>,
+    released: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl wiremock::Respond for Held {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let _ = self.arrived.send(());
+        let (released, wake) = &*self.released;
+        let held = released.lock().unwrap();
+        // Not for ever: a test that fails before it lets go ends anyway.
+        let _held = wake
+            .wait_timeout_while(held, std::time::Duration::from_secs(30), |r| !*r)
+            .unwrap();
+        container(self.body.clone())
+    }
+}
+
+/// Two adds of one source at once are taken one at a time: the second,
+/// for everyone, starts while the first, narrowed to carol, waits on Plex.
+/// When the first answers, its source is carol's alone, and the second is
+/// refused.
+#[tokio::test]
+async fn two_adds_of_one_source_are_taken_one_at_a_time() {
     use spoolframe_admin_api::SourceSharingChange;
     use spoolframe_server::principal::{Actor, Principal};
     let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
@@ -1317,41 +1475,83 @@ async fn a_narrowed_source_is_hidden_from_the_moment_it_is_served() {
         "#,
         tower.uri()
     );
-    let (root, dir, catalog, sharing) =
-        crate::settings::served_watching("source-add-hidden", &file).await;
+    let (root, dir, _catalog, sharing) =
+        crate::settings::served_watching("source-add-twice", &file).await;
     add_consumer(&root, "carol").await;
     root.plex_server_set_paths("plex".into(), files_here(dir.as_ref(), &["Bambi"]))
         .await
         .unwrap();
+    // From now on Plex lists its sections only once the test lets it.
+    let directories: Vec<_> = TOWER_SECTIONS
+        .iter()
+        .map(|(key, kind, title)| json!({ "key": key.to_string(), "type": kind, "title": title }))
+        .collect();
+    let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    Mock::given(method("GET"))
+        .and(path("/library/sections"))
+        .respond_with(Held {
+            body: json!({ "Directory": directories }),
+            arrived,
+            released: released.clone(),
+        })
+        .with_priority(1)
+        .mount(&tower)
+        .await;
     let dave = Actor {
         principal: Principal::LocalUser(spoolframe_server::store::users::LocalUserId::generate()),
         admin: false,
         federated: false,
     };
     let kids: spoolframe_types::LibraryId = "plex:2".parse().unwrap();
-    let mut changes = catalog.changes();
-    changes.mark_unchanged();
-    let watched = tokio::spawn(async move {
-        loop {
-            changes.changed().await.unwrap();
-            if sharing.sources().contains(&kids) {
-                return sharing.hidden_from(&dave).contains(&kids);
-            }
-        }
-    });
-    let narrowed = SourceSharingChange {
-        everyone: false,
-        people: vec!["carol".into()],
-        pairs: None,
+    let root = Arc::new(root);
+    let add = |everyone: bool, people: Vec<String>| {
+        let root = root.clone();
+        tokio::spawn(async move {
+            root.library_add(
+                "plex".into(),
+                "2".into(),
+                None,
+                Some(SourceSharingChange {
+                    everyone,
+                    people,
+                    pairs: None,
+                }),
+            )
+            .await
+        })
     };
-    root.library_add("plex".into(), "2".into(), None, Some(narrowed))
-        .await
-        .unwrap();
-    let hidden = tokio::time::timeout(std::time::Duration::from_secs(5), watched)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(hidden, "served to everyone before its sharing landed");
+    let narrowed = add(false, vec!["carol".into()]);
+    // The first waits on Plex.
+    reached.recv().await.unwrap();
+    let everyone = add(true, vec![]);
+    // The second goes as far as it can while the first waits: as far as
+    // Plex too, or until its sharing is written, or not at all. A second
+    // that writes nothing is waited for a while, then let be.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let written = !sharing.hidden_from(&dave).contains(&kids);
+        if written || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            _ = reached.recv() => break,
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+    {
+        let (released, wake) = &*released;
+        *released.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    assert_eq!(narrowed.await.unwrap().unwrap(), "plex:2");
+    assert!(
+        sharing.hidden_from(&dave).contains(&kids),
+        "the first add's source is not carol's alone"
+    );
+    let second = everyone.await.unwrap();
+    assert_eq!(code(second.unwrap_err()), error_code::INVALID_INPUT);
+    assert!(sharing.hidden_from(&dave).contains(&kids));
 }
 
 /// Review of 0.21.3 (P9-12): a preview sheet is served within its
@@ -3593,6 +3793,68 @@ async fn a_hidden_item_s_cached_artwork_is_refused() {
         .await;
     assert!(!matches!(response, ArtworkResponse::Ok(_)), "{response:?}");
     assert!(bytes.is_empty());
+}
+
+/// P9-12: on a server whose first Plex server serves every section, as
+/// one with no libraries chosen does, a source's sharing holds as it
+/// does for a chosen one: the listing and the item are alice's and the
+/// admin's, not bob's.
+#[tokio::test]
+async fn sharing_holds_while_every_section_is_served() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/21"))
+        .respond_with(container(json!({
+            "librarySectionID": 2,
+            "Metadata": [film("21", 2, "Bambi", 400).metadata()],
+        })))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let served = Served::start("sharing-every-section", &file).await;
+    served.server.add_user("bob", "correct horse", None).await;
+    let phc = spoolframe_server::auth::hash_password("correct horse")
+        .await
+        .unwrap();
+    served
+        .server
+        .store
+        .add_user("carol", None, &phc, spoolframe_types::Role::Admin)
+        .await
+        .unwrap();
+    kids_shared(&served, false).await;
+    let signed_in = async |name: &str| {
+        let client = served.server.client().await;
+        client.hello_with(None, Some(mkv_capabilities())).await;
+        let session = client.login(name, "correct horse").await;
+        (client, session)
+    };
+    let (bob, bob_session) = signed_in("bob").await;
+    let (carol, carol_session) = signed_in("carol").await;
+    let listed = libraries_of(&bob, &bob_session).await;
+    assert!(listed.iter().any(|l| l == "plex:1"), "{listed:?}");
+    assert!(!listed.iter().any(|l| l == "plex:2"), "{listed:?}");
+    assert!(
+        libraries_of(&carol, &carol_session)
+            .await
+            .iter()
+            .any(|l| l == "plex:2")
+    );
+    let item = async |client: &TestClient, session: &SessionId| {
+        client
+            .call(
+                Some(session),
+                Request::Item {
+                    id: media("plex:movie:21"),
+                },
+            )
+            .await
+    };
+    let read = item(&carol, &carol_session).await;
+    assert!(matches!(read, Response::Ok(Reply::Item { .. })), "{read:?}");
+    let read = item(&bob, &bob_session).await;
+    assert!(!matches!(read, Response::Ok(_)), "{read:?}");
 }
 
 /// P9-12, B-10's backstop: a playback whose item could not be looked up
