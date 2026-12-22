@@ -77,6 +77,22 @@ impl ServeLimits {
             },
         }
     }
+
+    /// For an app's own port on 127.0.0.1, which only its player reaches:
+    /// no cap and no timeout, as [`Default`]. An accept failure that passes
+    /// on its own (the app short of file descriptors for a moment, a
+    /// connection aborted before it was taken) is tried again for as long
+    /// as it lasts, and the port the player holds keeps answering; any
+    /// other ends serving at once. That is a socket the system took back:
+    /// the caller notices it no longer takes connections, and replaces it.
+    pub fn loopback() -> Self {
+        Self {
+            on_accept_error: OnAcceptError::RetryTransient {
+                max_backoff: Duration::from_secs(1),
+            },
+            ..Self::default()
+        }
+    }
 }
 
 /// [`ServeLimits::exposed`]'s connections from one address: a player
@@ -106,6 +122,38 @@ pub enum OnAcceptError {
         /// The longest wait between two tries.
         max_backoff: Duration,
     },
+    /// As [`Self::Retry`] for a failure that passes on its own: too many
+    /// files open, a connection aborted before it was taken, an
+    /// interrupted call, no memory or buffers for the moment. Any other
+    /// failure ends serving at once: the socket is gone, and retrying it
+    /// would only fail again (and log it) until the caller replaces it.
+    RetryTransient {
+        /// The longest wait between two tries.
+        max_backoff: Duration,
+    },
+}
+
+/// Whether a failed accept may pass if tried again: the listener is
+/// fine, the moment is not.
+fn transient(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM
+        );
+    }
+    false
 }
 
 /// The first wait after a failed accept.
@@ -131,15 +179,19 @@ impl AcceptFailures {
         self.in_a_row = 0;
     }
 
-    /// An accept failed: how long to wait before the next, or `None` to
-    /// stop serving.
-    pub(crate) fn next(&mut self) -> Option<Duration> {
+    /// An accept failed with `error`: how long to wait before the next,
+    /// or `None` to stop serving.
+    pub(crate) fn next(&mut self, error: &std::io::Error) -> Option<Duration> {
         self.in_a_row = self.in_a_row.saturating_add(1);
+        let backoff = |max_backoff: Duration| {
+            let doublings = (self.in_a_row - 1).min(16);
+            FIRST_WAIT.saturating_mul(1 << doublings).min(max_backoff)
+        };
         match self.policy {
             OnAcceptError::GiveUpAfter(most) => (self.in_a_row < most.get()).then_some(FIRST_WAIT),
-            OnAcceptError::Retry { max_backoff } => {
-                let doublings = (self.in_a_row - 1).min(16);
-                Some(FIRST_WAIT.saturating_mul(1 << doublings).min(max_backoff))
+            OnAcceptError::Retry { max_backoff } => Some(backoff(max_backoff)),
+            OnAcceptError::RetryTransient { max_backoff } => {
+                transient(error).then(|| backoff(max_backoff))
             }
         }
     }
@@ -290,7 +342,9 @@ mod tests {
     #[test]
     fn serve_without_limits_still_gives_up_after_twenty_failures() {
         let mut failures = AcceptFailures::new(ServeLimits::default().on_accept_error);
-        let waits: Vec<_> = std::iter::from_fn(|| failures.next()).take(100).collect();
+        let waits: Vec<_> = std::iter::from_fn(|| failures.next(&busy()))
+            .take(100)
+            .collect();
         assert_eq!(waits.len(), 19);
     }
 
@@ -298,10 +352,10 @@ mod tests {
     fn a_passed_accept_starts_the_count_again() {
         let mut failures = AcceptFailures::new(ServeLimits::default().on_accept_error);
         for _ in 0..19 {
-            failures.next();
+            failures.next(&busy());
         }
         failures.reset();
-        assert_eq!(failures.next(), Some(FIRST_WAIT));
+        assert_eq!(failures.next(&busy()), Some(FIRST_WAIT));
     }
 
     #[test]
@@ -309,11 +363,63 @@ mod tests {
         let limits =
             ServeLimits::exposed(NonZeroUsize::new(1).expect("one"), Duration::from_secs(1));
         let mut failures = AcceptFailures::new(limits.on_accept_error);
-        let waits: Vec<_> = std::iter::from_fn(|| failures.next())
+        let waits: Vec<_> = std::iter::from_fn(|| failures.next(&busy()))
             .take(10_000)
             .collect();
         assert_eq!(waits.len(), 10_000);
         assert_eq!(waits[0], FIRST_WAIT);
+        assert_eq!(waits.iter().max(), Some(&Duration::from_secs(1)));
+    }
+
+    /// A failure that passes: a connection aborted before it was taken.
+    /// By its kind, so on every platform.
+    fn busy() -> std::io::Error {
+        std::io::ErrorKind::ConnectionAborted.into()
+    }
+
+    // The errno tests: libc is a dependency on unix only.
+    #[cfg(unix)]
+    #[test]
+    fn a_loopback_port_stops_at_once_when_its_socket_is_gone() {
+        let mut failures = AcceptFailures::new(ServeLimits::loopback().on_accept_error);
+        assert_eq!(failures.next(&busy()), Some(FIRST_WAIT));
+        let gone = std::io::Error::from_raw_os_error(libc::EBADF);
+        assert_eq!(failures.next(&gone), None);
+        let invalid = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert_eq!(failures.next(&invalid), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loopback_port_waits_out_every_failure_that_passes() {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+            libc::EINTR,
+            libc::EAGAIN,
+        ] {
+            let mut failures = AcceptFailures::new(ServeLimits::loopback().on_accept_error);
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(
+                std::iter::from_fn(|| failures.next(&error))
+                    .take(100)
+                    .count()
+                    == 100,
+                "errno {code} is waited out"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loopback_port_never_stops_accepting() {
+        let mut failures = AcceptFailures::new(ServeLimits::loopback().on_accept_error);
+        let waits: Vec<_> = std::iter::from_fn(|| failures.next(&busy()))
+            .take(10_000)
+            .collect();
+        assert_eq!(waits.len(), 10_000);
         assert_eq!(waits.iter().max(), Some(&Duration::from_secs(1)));
     }
 

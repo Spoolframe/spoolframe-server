@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 use crate::bridge::{Bridge, Kind, Stream};
 use crate::limits::{AcceptFailures, PerAddress, SendIdle, ServeLimits};
 use crate::resource::{note, number, READ, SEGMENT_DEADLINE, SEGMENT_MAX, SEGMENT_RESTARTS};
-use crate::source::{FileRead, Segment, Source};
+use crate::source::{Encode, FileRead, Segment, Source};
 use crate::Error;
 
 
@@ -66,7 +66,7 @@ pub(crate) async fn accept<S: Source>(bridge: Bridge<S>, listener: TcpListener, 
             }
             Err(e) => {
                 tracing::warn!(error = %e, "bridge accept failed");
-                match failures.next() {
+                match failures.next(&e) {
                     Some(wait) => tokio::time::sleep(wait).await,
                     None => return,
                 }
@@ -546,7 +546,7 @@ fn media_segment(name: &str) -> Option<(u32, u32)> {
 /// A segment's answer, open: its body arriving, and when the whole segment
 /// must be in by.
 struct Opened<S: Source> {
-    identity: tokio::sync::watch::Receiver<S::Snapshot>,
+    identity: Encode<S>,
     body: S::Segment,
     deadline: tokio::time::Instant,
 }
@@ -560,7 +560,14 @@ async fn open_segment<S: Source>(stream: &Stream<S>, variant: u32, n: u32) -> Re
     let deadline = tokio::time::Instant::now() + SEGMENT_DEADLINE;
     let mut restarts = 0;
     loop {
-        let identity = stream.playback.changes();
+        // Watched before the plan is checked: a new plan between the two
+        // is then a change the open sees, not the baseline it starts from.
+        let mut identity = Encode::of(&stream.playback);
+        // A retry after a change reads the playback as it is now: past a
+        // new plan that is another token's to serve, not this one's.
+        if stream.playback.replanned() {
+            return Err(Error::Replanned);
+        }
         let open = tokio::time::timeout_at(deadline, stream.playback.segment_stream(variant, n, 0, SEGMENT_MAX));
         match open.await.map_err(|_| Error::Other(format!("segment {n} took too long")))? {
             Ok(body) => {
@@ -568,7 +575,7 @@ async fn open_segment<S: Source>(stream: &Stream<S>, variant: u32, n: u32) -> Re
                     return Err(Error::Other(format!("segment {n} is bigger than {} MiB", SEGMENT_MAX >> 20)));
                 }
                 *epoch.lock().expect("never poisoned") = body.epoch();
-                if identity.has_changed().unwrap_or(true) {
+                if identity.changed(&stream.playback) {
                     restarts += 1;
                     if restarts > SEGMENT_RESTARTS { return Err(Error::Other("playback keeps changing".into())); }
                     continue;
@@ -589,7 +596,7 @@ async fn open_segment<S: Source>(stream: &Stream<S>, variant: u32, n: u32) -> Re
 /// A streamed segment's progress.
 struct Delivery<S: Source> {
     read_id: u64,
-    identity: tokio::sync::watch::Receiver<S::Snapshot>,
+    identity: Encode<S>,
     stream: Arc<Stream<S>>,
     variant: u32,
     n: u32,
@@ -662,14 +669,14 @@ impl<S: Source> Delivery<S> {
                 self.delivered();
                 return Ok(None);
             }
-            if self.identity.has_changed().unwrap_or(true) {
+            if self.identity.changed(&self.stream.playback) {
                 return Err(self.short("playback identity changed".into()));
             }
             let piece = tokio::select! {
                 piece = tokio::time::timeout_at(self.deadline, self.body.next()) => piece,
                 _ = self.stream.cancelled() => return Err(self.short("playback URL retired".into())),
             };
-            if self.identity.has_changed().unwrap_or(true) {
+            if self.identity.changed(&self.stream.playback) {
                 return Err(self.short("playback identity changed during read".into()));
             }
             let Ok(piece) = piece else {
@@ -730,7 +737,7 @@ impl<S: Source> Delivery<S> {
 
     /// Ask for the rest of the segment from `offset`.
     async fn reopen(&mut self) -> Result<(), std::io::Error> {
-        if self.identity.has_changed().unwrap_or(true) {
+        if self.identity.changed(&self.stream.playback) {
             return Err(self.short("playback identity changed before reopen".into()));
         }
         // On from this reader's own answer, under the identity it opened
@@ -753,7 +760,7 @@ impl<S: Source> Delivery<S> {
             }
             Err(e) => return Err(self.short(e.to_string())),
         };
-        if self.identity.has_changed().unwrap_or(true) {
+        if self.identity.changed(&self.stream.playback) {
             return Err(self.short("playback identity changed during reopen".into()));
         }
         if body.epoch() != self.epoch {

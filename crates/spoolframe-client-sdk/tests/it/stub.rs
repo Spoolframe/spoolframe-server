@@ -105,6 +105,13 @@ struct State {
     expired_reads: Mutex<Vec<u64>>,
     /// The size of the file each playback started plays, when not 1000.
     playback_size: Mutex<Option<u64>>,
+    /// Every playback's revision, as `PlaybackRevision` gives it: a media
+    /// read at another is refused with `RevisionConflict`.
+    revision: std::sync::atomic::AtomicU64,
+    /// Each media read moves the playback on before it is answered.
+    move_on_read: AtomicBool,
+    /// How many media reads arrived.
+    media_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The order requests arrived in, across every stub: what came after
@@ -456,6 +463,27 @@ impl Stub {
         self.state.refused.lock().remove(kind);
     }
 
+    /// Move every playback on to `revision` without a control reply
+    /// saying so: as a seek applied whose answer was lost, or a paired
+    /// origin's move.
+    #[allow(dead_code)]
+    pub fn move_playbacks_to(&self, revision: u64) {
+        self.state.revision.store(revision, Ordering::SeqCst);
+    }
+
+    /// Move every playback on once more as each media read arrives,
+    /// before it is answered, while `moving`.
+    #[allow(dead_code)]
+    pub fn move_playbacks_on_each_read(&self, moving: bool) {
+        self.state.move_on_read.store(moving, Ordering::SeqCst);
+    }
+
+    /// How many media reads arrived.
+    #[allow(dead_code)]
+    pub fn media_reads(&self) -> usize {
+        self.state.media_reads.load(Ordering::SeqCst)
+    }
+
     /// Start each playback from now on on a file of `size` bytes: another
     /// file than before, which a resume does not swap in.
     pub fn playback_size(&self, size: u64) {
@@ -639,6 +667,24 @@ async fn stream(
             }
             let _ = send.stopped().await;
             return;
+        }
+        if let ResourceRequest::Media { revision, .. } = &request {
+            state.media_reads.fetch_add(1, Ordering::SeqCst);
+            let current = if state.move_on_read.load(Ordering::SeqCst) {
+                state.revision.fetch_add(1, Ordering::SeqCst) + 1
+            } else {
+                state.revision.load(Ordering::SeqCst)
+            };
+            if *revision != current {
+                let conflict = ResourceResponse::Error {
+                    error: Error::RevisionConflict { revision: current },
+                };
+                if write_frame(&mut send, &conflict).await.is_ok() {
+                    let _ = send.finish();
+                }
+                let _ = send.stopped().await;
+                return;
+            }
         }
         let (length, bytes) = state.body.lock().clone();
         let metadata = match request {
@@ -925,7 +971,9 @@ fn answer(
             web_url,
         },
         Request::Ping => Reply::Pong,
-        Request::PlaybackRevision { .. } => Reply::PlaybackRevision { revision: 0 },
+        Request::PlaybackRevision { .. } => Reply::PlaybackRevision {
+            revision: state.revision.load(Ordering::SeqCst),
+        },
         // "one-time" stands for a password an admin reset to.
         Request::LoginPassword(login) => Reply::LoggedIn {
             session: SessionId::from(if login.username == "alice" {

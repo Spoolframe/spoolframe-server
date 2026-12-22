@@ -2683,6 +2683,30 @@ impl Client {
         Ok(found)
     }
 
+    /// A read at revision `used` the server refused because the playback
+    /// is at `current`: it moved without a control reply saying so (one
+    /// applied whose answer was lost, or a paired origin's move). The
+    /// cache holds `current` from now on, unless a control call changed
+    /// it meanwhile, which knows better. The revision to read at again.
+    pub(crate) async fn revision_moved(
+        &self,
+        server: EndpointId,
+        session: &SessionId,
+        handle: &spoolframe_protocol::PlaybackHandle,
+        used: u64,
+        current: u64,
+    ) -> u64 {
+        let state = self.revision_state(server, session, handle);
+        let mut revision = state.lock().await;
+        match *revision {
+            Some(cached) if cached != used => cached,
+            _ => {
+                *revision = Some(current);
+                current
+            }
+        }
+    }
+
     /// Run `exchange` on `server`'s connection. When the connection fails
     /// under it (no answer in time, a broken stream), it is asked for a
     /// `Ping`; unanswered, it is dropped, and the next call dials. Then an

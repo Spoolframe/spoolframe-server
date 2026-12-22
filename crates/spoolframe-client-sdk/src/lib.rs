@@ -18,6 +18,12 @@
 //! back to the foreground or the device wakes, so connections that died
 //! while it was away are dropped before a request waits on one.
 
+// rustc 1.98 (the SDK's MSRV) runs out of query depth at the default 128
+// computing the layout of the session's deepest async blocks (the
+// catalog view's, through a read's revision retry); later compilers do
+// not. Raising it changes nothing in the code built.
+#![recursion_limit = "256"]
+
 mod app_links;
 mod call_scope;
 pub use call_scope::CallScope;

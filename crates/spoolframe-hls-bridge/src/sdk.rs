@@ -104,6 +104,14 @@ impl Source for SdkSource {
         now.plan != self.plan || self.replanned()
     }
 
+    /// A segment's bytes are its encode's: a new plan, epoch (a seek, a
+    /// track or quality change) or handle (a resume) may change them; a
+    /// re-plan that only gives the link's verdict
+    /// ([`sdk::Playback::wan`], [`sdk::Playback::seen_path`]) does not.
+    fn segment_changed(&self, was: &sdk::Playback, now: &sdk::Playback) -> bool {
+        segment_moved(&self.plan, self.replanned(), was, now)
+    }
+
     async fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, Error> {
         Ok(self.playback.read(offset, length).await?)
     }
@@ -196,6 +204,28 @@ impl Segment for SdkSegment {
     }
 }
 
+/// [`SdkSource::segment_changed`] of a source serving `plan`, the
+/// playback `replanned` away from it or not.
+fn segment_moved(
+    plan: &sdk::PlaybackPlan,
+    replanned: bool,
+    was: &sdk::Playback,
+    now: &sdk::Playback,
+) -> bool {
+    replanned || now.plan != *plan || !same_encode(was, now)
+}
+
+/// Whether `was` and `now` read the same encode: they differ in nothing
+/// but the link's verdict. Any other field counts, one added later too.
+fn same_encode(was: &sdk::Playback, now: &sdk::Playback) -> bool {
+    let verdict_only = sdk::Playback {
+        wan: now.wan,
+        seen_path: now.seen_path.clone(),
+        ..was.clone()
+    };
+    *now == verdict_only
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +309,73 @@ mod tests {
             reasons: vec!["audio 0".into()],
         };
         assert!(Kind::of(&playback(unsupported, 0)).is_none());
+    }
+
+    #[test]
+    fn a_new_verdict_on_the_link_is_the_same_encode() {
+        let was = playback(converted(Delivery::Hls), 3);
+        let now = sdk::Playback {
+            wan: Some(true),
+            seen_path: Some(sdk::SeenPath::new(sdk::SeenPathKind::Relay, None, None)),
+            ..was.clone()
+        };
+        assert!(same_encode(&was, &now));
+    }
+
+    #[test]
+    fn a_new_epoch_handle_or_plan_is_another_encode() {
+        let was = playback(converted(Delivery::Hls), 3);
+        let epoch = sdk::Playback {
+            epoch: 4,
+            ..was.clone()
+        };
+        let handle = sdk::Playback {
+            handle: sdk::PlaybackHandle::from("q"),
+            ..was.clone()
+        };
+        let plan = sdk::Playback {
+            plan: direct(Container::Mp4),
+            ..was.clone()
+        };
+        assert!(!same_encode(&was, &epoch));
+        assert!(!same_encode(&was, &handle));
+        assert!(!same_encode(&was, &plan));
+    }
+
+    #[test]
+    fn a_segment_moves_when_its_source_was_planned_again() {
+        let was = playback(converted(Delivery::Hls), 3);
+        assert!(segment_moved(&was.plan, true, &was, &was.clone()));
+    }
+
+    #[test]
+    fn a_segment_moves_when_the_playback_is_not_its_source_s_plan() {
+        let was = playback(converted(Delivery::Hls), 3);
+        assert!(segment_moved(
+            &direct(Container::Mp4),
+            false,
+            &was,
+            &was.clone()
+        ));
+    }
+
+    #[test]
+    fn a_segment_stays_through_a_new_verdict_on_its_own_plan() {
+        let was = playback(converted(Delivery::Hls), 3);
+        let now = sdk::Playback {
+            wan: Some(false),
+            ..was.clone()
+        };
+        assert!(!segment_moved(&was.plan, false, &was, &now));
+    }
+
+    #[test]
+    fn any_other_field_is_another_encode() {
+        let was = playback(converted(Delivery::Hls), 3);
+        let now = sdk::Playback {
+            size: 4096,
+            ..was.clone()
+        };
+        assert!(!same_encode(&was, &now));
     }
 }

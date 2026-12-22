@@ -40,14 +40,17 @@ pub struct Subtitle {
 pub trait Source: Send + Sync + 'static {
     /// What [`Self::changes`] carries. The bridge asks whether it
     /// changed, and of a direct play's, whether the file did
-    /// ([`Self::file_changed`]).
-    type Snapshot: Send + Sync + 'static;
+    /// ([`Self::file_changed`]); an HLS read keeps the one it opened
+    /// under, to ask whether its segment's bytes did
+    /// ([`Self::segment_changed`]).
+    type Snapshot: Clone + Send + Sync + 'static;
     /// A segment's answer, its bytes arriving.
     type Segment: Segment;
 
     /// The playback after each change: a seek, a subtitle change, or a
     /// resume behind the player's back. A segment read begun before a
-    /// change is not continued after it.
+    /// change that may be of its bytes ([`Self::segment_changed`]) is not
+    /// continued after it.
     fn changes(&self) -> watch::Receiver<Self::Snapshot>;
 
     /// Whether the playback was planned again since it was served. The app
@@ -63,6 +66,17 @@ pub trait Source: Send + Sync + 'static {
     /// goes on through them.
     fn file_changed(&self, now: &Self::Snapshot) -> bool {
         let _ = now;
+        true
+    }
+
+    /// Whether an HLS segment read opened with the playback `was` may now,
+    /// the playback `now`, be of other bytes: another encode, plan or
+    /// handle. Such a read is cut, and the player asks for the segment
+    /// again. By default every change counts; a source whose changes may
+    /// leave the encode as it was (a new verdict on the link) says which
+    /// do not, and a segment read goes on through them.
+    fn segment_changed(&self, was: &Self::Snapshot, now: &Self::Snapshot) -> bool {
+        let _ = (was, now);
         true
     }
 
@@ -189,4 +203,35 @@ pub trait Segment: Send + Sized + 'static {
     /// Read on from where this answer stopped, up to `length` bytes, from
     /// the encode it was opened in or not at all.
     fn reopen(&self, length: u64) -> impl Future<Output = Result<Self, Error>> + Send;
+}
+
+/// A segment read's watch on its playback: whether a change since it
+/// opened may have changed the segment's bytes
+/// ([`Source::segment_changed`]). A change that did not (a new verdict on
+/// the link) is taken as seen, and the read goes on.
+pub(crate) struct Encode<S: Source> {
+    changes: watch::Receiver<S::Snapshot>,
+    opened: S::Snapshot,
+}
+
+impl<S: Source> Encode<S> {
+    /// The playback as `source` is now.
+    pub(crate) fn of(source: &S) -> Self {
+        let mut changes = source.changes();
+        let opened = changes.borrow_and_update().clone();
+        Self { changes, opened }
+    }
+
+    /// Whether the segment's bytes may have changed since [`Self::of`]. A
+    /// source that stopped telling its changes counts as changed.
+    pub(crate) fn changed(&mut self, source: &S) -> bool {
+        match self.changes.has_changed() {
+            Ok(false) => false,
+            Ok(true) => {
+                let now = self.changes.borrow_and_update().clone();
+                source.segment_changed(&self.opened, &now)
+            }
+            Err(_) => true,
+        }
+    }
 }

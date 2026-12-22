@@ -873,6 +873,16 @@ pub(crate) fn unexpected(reply: Reply) -> SdkError {
     SdkError::Protocol(format!("unexpected reply {}", reply.name()))
 }
 
+/// The revision a media read's `RevisionConflict` says the playback is at.
+fn media_conflict(response: &MediaReadResponse) -> Option<u64> {
+    match response {
+        MediaReadResponse::Err(spoolframe_protocol::Error::RevisionConflict { revision }) => {
+            Some(*revision)
+        }
+        _ => None,
+    }
+}
+
 /// A re-plan's answer: the new plan, or the reply that is not one.
 fn playback_changed(reply: Reply) -> Result<PlaybackChange, SdkError> {
     match reply {
@@ -1082,28 +1092,24 @@ impl Session {
             }
             _ => unreachable!(),
         };
-        let revision = self
-            .client
-            .playback_revision(self.server, &self.token, handle)
-            .await?;
         let chunk = matches!(request, Request::ReadSubtitle { .. });
-        let request = match request {
+        let at = |revision| match &request {
             Request::ReadSubtitle {
                 handle,
                 offset,
                 version,
             } => ResourceRequest::Subtitle {
                 session: self.token.clone(),
-                handle,
+                handle: handle.clone(),
                 revision,
-                offset,
-                version,
+                offset: *offset,
+                version: *version,
             },
             Request::ReadSubtitleSegment { handle, n } => ResourceRequest::SubtitleSegment {
                 session: self.token.clone(),
-                handle,
+                handle: handle.clone(),
                 revision,
-                segment: n,
+                segment: *n,
             },
             _ => unreachable!(),
         };
@@ -1113,15 +1119,37 @@ impl Session {
         } else {
             spoolframe_protocol::MAX_READ
         };
-        let (reply, bytes) = self
-            .client
-            .on_connection(self.server, Some(&self.token), true, |conn| {
-                let request = &request;
-                async move {
-                    conn.resource(request, maximum, timeouts.of_read(), timeouts.request)
-                        .await
-                }
-            })
+        let (revision, (reply, bytes)) = self
+            .at_revision(
+                handle,
+                |revision| {
+                    let request = at(revision);
+                    async move {
+                        let answer = self
+                            .client
+                            .on_connection(self.server, Some(&self.token), true, |conn| {
+                                let request = &request;
+                                async move {
+                                    conn.resource(
+                                        request,
+                                        maximum,
+                                        timeouts.of_read(),
+                                        timeouts.request,
+                                    )
+                                    .await
+                                }
+                            })
+                            .await?;
+                        Ok((revision, answer))
+                    }
+                },
+                |(_, (reply, _))| match reply {
+                    ResourceResponse::Error {
+                        error: spoolframe_protocol::Error::RevisionConflict { revision },
+                    } => Some(*revision),
+                    _ => None,
+                },
+            )
             .await?;
         match reply {
             ResourceResponse::Ready {
@@ -2758,27 +2786,30 @@ impl Session {
     ) -> Result<(MediaReadResponse, Vec<u8>), SdkError> {
         let timeouts = self.client.inner.timeouts;
         let trace = self.client.trace();
-        let revision = self
-            .client
-            .playback_revision(self.server, &self.token, &request.handle)
-            .await?;
         let metering = self.metering(direct);
-        self.client
-            .on_connection(self.server, Some(&self.token), true, |conn| {
-                let (metering, trace) = (metering.clone(), trace.clone());
-                async move {
-                    conn.read(
-                        request,
-                        revision,
-                        trace,
-                        timeouts.of_read(),
-                        timeouts.request,
-                        metering,
-                    )
-                    .await
-                }
-            })
-            .await
+        self.at_revision(
+            &request.handle,
+            |revision| {
+                let (metering, trace) = (&metering, &trace);
+                self.client
+                    .on_connection(self.server, Some(&self.token), true, move |conn| {
+                        let (metering, trace) = (metering.clone(), trace.clone());
+                        async move {
+                            conn.read(
+                                request,
+                                revision,
+                                trace,
+                                timeouts.of_read(),
+                                timeouts.request,
+                                metering,
+                            )
+                            .await
+                        }
+                    })
+            },
+            |(response, _)| media_conflict(response),
+        )
+        .await
     }
 
     /// [`Self::read_media`]'s answer, with its body to read as it arrives.
@@ -2792,27 +2823,69 @@ impl Session {
     ) -> Result<(MediaReadResponse, Option<crate::connection::BodyStream>), SdkError> {
         let timeouts = self.client.inner.timeouts;
         let trace = self.client.trace();
+        let metering = self.metering(direct);
+        self.at_revision(
+            &request.handle,
+            |revision| {
+                let (metering, trace) = (&metering, &trace);
+                self.client
+                    .on_connection(self.server, Some(&self.token), true, move |conn| {
+                        let (metering, trace) = (metering.clone(), trace.clone());
+                        async move {
+                            conn.read_open(
+                                request,
+                                revision,
+                                trace,
+                                timeouts.of_read(),
+                                timeouts.request,
+                                metering,
+                            )
+                            .await
+                        }
+                    })
+            },
+            |(response, _)| media_conflict(response),
+        )
+        .await
+    }
+
+    /// `read` at the playback's revision. The server moves a playback on
+    /// without this client's control reply saying so (a seek applied
+    /// whose answer was lost, a paired origin's move) and then refuses
+    /// every read at the cached revision with `RevisionConflict`: the
+    /// revision it names is kept and the read asked once more at it. A
+    /// second conflict is the answer, its revision kept too, so the next
+    /// read or control call starts from the latest the server named.
+    async fn at_revision<T, Fut>(
+        &self,
+        handle: &PlaybackHandle,
+        read: impl Fn(u64) -> Fut,
+        conflict: impl Fn(&T) -> Option<u64>,
+    ) -> Result<T, SdkError>
+    where
+        Fut: Future<Output = Result<T, SdkError>>,
+    {
         let revision = self
             .client
-            .playback_revision(self.server, &self.token, &request.handle)
+            .playback_revision(self.server, &self.token, handle)
             .await?;
-        let metering = self.metering(direct);
-        self.client
-            .on_connection(self.server, Some(&self.token), true, |conn| {
-                let (metering, trace) = (metering.clone(), trace.clone());
-                async move {
-                    conn.read_open(
-                        request,
-                        revision,
-                        trace,
-                        timeouts.of_read(),
-                        timeouts.request,
-                        metering,
-                    )
-                    .await
+        let answer = read(revision).await?;
+        match conflict(&answer) {
+            Some(current) if current != revision => {
+                let again = self
+                    .client
+                    .revision_moved(self.server, &self.token, handle, revision, current)
+                    .await;
+                let answer = read(again).await?;
+                if let Some(latest) = conflict(&answer).filter(|latest| *latest != again) {
+                    self.client
+                        .revision_moved(self.server, &self.token, handle, again, latest)
+                        .await;
                 }
-            })
-            .await
+                Ok(answer)
+            }
+            _ => Ok(answer),
+        }
     }
 
     /// How a read is metered: a direct read whole; a converted one (an HLS

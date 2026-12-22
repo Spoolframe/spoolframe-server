@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -32,8 +32,8 @@ struct Answer {
     epoch: u32,
     /// What each reopen after this answer gets, in order.
     rest: Vec<Answer>,
-    /// The playback becomes another after this many pieces.
-    change_after: Option<usize>,
+    /// This change is made to the playback after this many pieces.
+    change_after: Option<(usize, Change)>,
 }
 
 impl Answer {
@@ -64,8 +64,39 @@ struct Fake {
     /// Segments read whole (the init segments): bytes and the size said.
     whole: Mutex<HashMap<At, (Vec<u8>, u64)>>,
     subtitles: Mutex<HashMap<u32, Result<Vec<u8>, Error>>>,
-    changes: Option<watch::Sender<u32>>,
+    changes: Option<watch::Sender<Snapshot>>,
     replanned: AtomicBool,
+    /// At most this many bytes per whole read; 0 for no limit.
+    whole_step: AtomicUsize,
+    /// The offsets of the whole reads, in order.
+    whole_reads: Mutex<Vec<u64>>,
+    /// A change made as a whole read from this offset is answered.
+    whole_change: Mutex<Option<(u64, Change)>>,
+    /// A change made as the next segment open is answered.
+    open_change: Mutex<Option<Change>>,
+    /// A new plan made as `replanned()` is asked for the this-many-th
+    /// time and answers it was not; 0 for never.
+    replan_at_check: AtomicUsize,
+    /// How many times `replanned()` was asked.
+    checks: AtomicUsize,
+}
+
+/// The fake playback: its encode, and the link's verdict on it.
+#[derive(Clone, Copy, Default)]
+struct Snapshot {
+    encode: u32,
+    link: u32,
+}
+
+/// A change to the playback.
+#[derive(Clone, Copy)]
+enum Change {
+    /// Another encode: a seek, a new plan.
+    Encode,
+    /// A new verdict on the link only.
+    Link,
+    /// Another plan, which another token serves.
+    Replan,
 }
 
 #[derive(Clone)]
@@ -75,7 +106,7 @@ impl Src {
     fn new(file: &[u8]) -> Self {
         Self(Arc::new(Fake {
             file: file.to_vec(),
-            changes: Some(watch::channel(0).0),
+            changes: Some(watch::channel(Snapshot::default()).0),
             ..Fake::default()
         }))
     }
@@ -88,9 +119,15 @@ impl Src {
         self.0.opens.lock().insert((variant, n), answers.into());
     }
 
-    fn change(&self) {
+    fn make(&self, change: Change) {
+        if matches!(change, Change::Replan) {
+            self.0.replanned.store(true, Ordering::Relaxed);
+        }
         if let Some(changes) = &self.0.changes {
-            changes.send_modify(|n| *n += 1);
+            changes.send_modify(|now| match change {
+                Change::Encode | Change::Replan => now.encode += 1,
+                Change::Link => now.link += 1,
+            });
         }
     }
 }
@@ -104,7 +141,7 @@ struct FakeSegment {
     complete: bool,
     epoch: u32,
     rest: VecDeque<Answer>,
-    change_after: Option<usize>,
+    change_after: Option<(usize, Change)>,
 }
 
 impl FakeSegment {
@@ -137,8 +174,10 @@ impl Segment for FakeSegment {
         self.epoch
     }
     async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        if self.change_after == Some(self.given) {
-            self.source.change();
+        if let Some((after, change)) = self.change_after
+            && after == self.given
+        {
+            self.source.make(change);
         }
         self.given += 1;
         Ok(self.pieces.pop_front())
@@ -155,15 +194,24 @@ impl Segment for FakeSegment {
 }
 
 impl Source for Src {
-    type Snapshot = u32;
+    type Snapshot = Snapshot;
     type Segment = FakeSegment;
 
-    fn changes(&self) -> watch::Receiver<u32> {
+    fn changes(&self) -> watch::Receiver<Snapshot> {
         self.0.changes.as_ref().expect("made with one").subscribe()
     }
 
+    fn segment_changed(&self, was: &Snapshot, now: &Snapshot) -> bool {
+        was.encode != now.encode
+    }
+
     fn replanned(&self) -> bool {
-        self.0.replanned.load(Ordering::Relaxed)
+        let replanned = self.0.replanned.load(Ordering::Relaxed);
+        let check = self.0.checks.fetch_add(1, Ordering::Relaxed) + 1;
+        if check == self.0.replan_at_check.load(Ordering::Relaxed) {
+            self.make(Change::Replan);
+        }
+        replanned
     }
 
     async fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, Error> {
@@ -188,12 +236,21 @@ impl Source for Src {
         offset: u64,
         length: u64,
     ) -> Result<Chunk, Error> {
+        self.0.whole_reads.lock().push(offset);
+        let change = self.0.whole_change.lock().take_if(|(at, _)| *at == offset);
+        if let Some((_, change)) = change {
+            self.make(change);
+        }
         let whole = self.0.whole.lock();
         let Some((bytes, size)) = whole.get(&(variant, n)) else {
             return Err(Error::Other("no such segment".into()));
         };
+        let step = match self.0.whole_step.load(Ordering::Relaxed) {
+            0 => length as usize,
+            step => step.min(length as usize),
+        };
         let start = (offset as usize).min(bytes.len());
-        let end = (start + length as usize).min(bytes.len());
+        let end = (start + step).min(bytes.len());
         Ok(Chunk {
             bytes: bytes[start..end].to_vec(),
             size: *size,
@@ -210,6 +267,10 @@ impl Source for Src {
         _: u64,
     ) -> Result<FakeSegment, Error> {
         self.0.opened.lock().push((variant, n));
+        let change = self.0.open_change.lock().take();
+        if let Some(change) = change {
+            self.make(change);
+        }
         let answer = {
             let mut opens = self.0.opens.lock();
             let Some(queue) = opens.get_mut(&(variant, n)) else {
@@ -642,7 +703,7 @@ async fn a_segment_whose_playback_changes_part_way_ends_short() {
     let (bridge, addr) = bridge().await;
     let source = Src::new(b"");
     let mut answer = Answer::whole(b"abcdef", 3);
-    answer.change_after = Some(1);
+    answer.change_after = Some((1, Change::Encode));
     source.opens(0, 5, vec![Ok(answer)]);
     let token = hls(&bridge, &source);
     // Cut before or after the headers went out, as hyper flushes them:
@@ -654,6 +715,110 @@ async fn a_segment_whose_playback_changes_part_way_ends_short() {
             .iter()
             .any(|n| n.contains("identity changed")),
         "the playback log says why"
+    );
+}
+
+#[tokio::test]
+async fn a_segment_goes_on_through_a_new_verdict_on_the_link() {
+    let (bridge, addr) = bridge().await;
+    let source = Src::new(b"");
+    let mut answer = Answer::whole(b"abcdef", 3);
+    answer.change_after = Some((1, Change::Link));
+    source.opens(0, 5, vec![Ok(answer)]);
+    let token = hls(&bridge, &source);
+    let fetched = get(addr, &format!("/{token}/seg5.m4s")).await;
+    assert_eq!(
+        (fetched.status, fetched.text()),
+        (StatusCode::OK, "abcdef".into())
+    );
+    assert_eq!(*source.0.opened.lock(), vec![(0, 5)], "opened once");
+}
+
+/// An init segment of `abcdef`, read whole two bytes at a time, with
+/// `change` made as the read from byte 2 is answered: what it reads.
+async fn init_read_through(change: Change) -> (Result<Vec<u8>, Error>, Vec<u64>) {
+    let bridge = Bridge::new();
+    let source = Src::new(b"");
+    source
+        .0
+        .whole
+        .lock()
+        .insert((0, 0), (b"abcdef".to_vec(), 6));
+    source.0.whole_step.store(2, Ordering::Relaxed);
+    *source.0.whole_change.lock() = Some((2, change));
+    let token = hls(&bridge, &source);
+    let read = bridge
+        .resource(&token, "init.mp4")
+        .await
+        .map(|found| found.expect("a resource").1);
+    let reads = source.0.whole_reads.lock().clone();
+    (read, reads)
+}
+
+#[tokio::test]
+async fn a_segment_read_whole_keeps_its_bytes_through_a_new_verdict_on_the_link() {
+    let (read, reads) = init_read_through(Change::Link).await;
+    assert_eq!(
+        (read.expect("reads"), reads),
+        (b"abcdef".to_vec(), vec![0, 2, 4])
+    );
+}
+
+#[tokio::test]
+async fn a_segment_read_whole_starts_again_in_another_encode() {
+    let (read, reads) = init_read_through(Change::Encode).await;
+    assert_eq!(
+        (read.expect("reads"), reads),
+        (b"abcdef".to_vec(), vec![0, 2, 0, 2, 4])
+    );
+}
+
+#[tokio::test]
+async fn a_segment_read_whole_ends_at_a_new_plan() {
+    let (read, reads) = init_read_through(Change::Replan).await;
+    assert!(matches!(read, Err(Error::Replanned)), "{read:?}");
+    assert_eq!(
+        reads,
+        vec![0, 2],
+        "nothing of the new plan read under the old token"
+    );
+}
+
+#[tokio::test]
+async fn a_segment_whose_plan_changes_as_it_opens_is_gone() {
+    let (bridge, addr) = bridge().await;
+    let source = Src::new(b"");
+    source.opens(0, 5, vec![Ok(Answer::whole(b"abcdef", 1))]);
+    *source.0.open_change.lock() = Some(Change::Replan);
+    let token = hls(&bridge, &source);
+    assert_eq!(
+        get(addr, &format!("/{token}/seg5.m4s")).await.status,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        *source.0.opened.lock(),
+        vec![(0, 5)],
+        "not opened again under the old token"
+    );
+}
+
+#[tokio::test]
+async fn a_segment_whose_plan_changes_as_its_plan_is_checked_is_gone() {
+    let (bridge, addr) = bridge().await;
+    let source = Src::new(b"");
+    source.opens(0, 5, vec![Ok(Answer::whole(b"abcdef", 1))]);
+    // The route's check, then the open's: the plan changes as the open
+    // checks it, before the segment is opened.
+    source.0.replan_at_check.store(2, Ordering::Relaxed);
+    let token = hls(&bridge, &source);
+    assert_eq!(
+        get(addr, &format!("/{token}/seg5.m4s")).await.status,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        source.0.checks.load(Ordering::Relaxed),
+        3,
+        "checked on entry, before the open and before its retry"
     );
 }
 

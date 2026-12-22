@@ -439,3 +439,67 @@ async fn a_streamed_segment_hands_on_its_first_bytes_before_the_rest() {
     })
     .await;
 }
+
+/// A playback the server moved on without a control reply saying so (a
+/// seek it applied whose answer was lost on a connection that still
+/// answers, or a paired origin's move): the read at the cached revision
+/// is refused, and asked once more at the revision the refusal names. It
+/// used to fail `RevisionConflict` on every read until a control call
+/// happened to fail, and a progressive reader built itself again in a
+/// loop with no bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_after_the_playback_moved_unseen_is_asked_again_at_its_revision() {
+    use spoolframe_client_sdk::PlaybackHandle;
+    within(async {
+        let stub = Stub::start().await;
+        let (client, alice) = signed_in(&stub).await;
+        let handle = PlaybackHandle::from("stub");
+        stub.body(3, b"abc");
+        assert_eq!(alice.read(&handle, 0, 4).await.unwrap(), b"abc");
+        stub.move_playbacks_to(1);
+
+        assert_eq!(alice.read(&handle, 0, 4).await.unwrap(), b"abc");
+        assert_eq!(
+            stub.media_reads(),
+            3,
+            "one read, then one refused and one again"
+        );
+        // The revision is kept: the next read is asked once.
+        assert_eq!(alice.read(&handle, 0, 4).await.unwrap(), b"abc");
+        assert_eq!(stub.media_reads(), 4);
+        client.close().await;
+        stub.stop().await;
+    })
+    .await;
+}
+
+/// The read asked again is refused too: that refusal is the answer, not
+/// a third try. Its revision is kept, so the next read starts there and
+/// is answered at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_refused_twice_for_its_revision_fails_after_one_try_more() {
+    use spoolframe_client_sdk::PlaybackHandle;
+    within(async {
+        let stub = Stub::start().await;
+        let (client, alice) = signed_in(&stub).await;
+        let handle = PlaybackHandle::from("stub");
+        stub.body(3, b"abc");
+        assert_eq!(alice.read(&handle, 0, 4).await.unwrap(), b"abc");
+        stub.move_playbacks_to(2);
+        stub.move_playbacks_on_each_read(true);
+
+        let read = alice.read(&handle, 0, 4).await;
+        assert!(
+            matches!(read, Err(SdkError::RevisionConflict { revision: 4 })),
+            "{read:?}"
+        );
+        assert_eq!(stub.media_reads(), 3);
+        // At 4 from now on, the revision the second refusal named.
+        stub.move_playbacks_on_each_read(false);
+        assert_eq!(alice.read(&handle, 0, 4).await.unwrap(), b"abc");
+        assert_eq!(stub.media_reads(), 4);
+        client.close().await;
+        stub.stop().await;
+    })
+    .await;
+}

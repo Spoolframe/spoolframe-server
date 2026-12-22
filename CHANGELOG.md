@@ -7,14 +7,49 @@
   browser kept the file. After the download, the backup page asks the
   admin to check the file and click **I have the file**, which calls the
   new `admin.backupSaved`: it counts the key that backup holds, and only
-  while it is still the server's key. Only then does the backup banner go away and
-  `secrets.sealing = auto` seal. A backup made with the CLI counts as
-  saved, as before.
+  while it is still the server's key. Only then does the backup banner
+  go away and `secrets.sealing = auto` seal. A backup made with the CLI
+  counts as saved, as before. The web UI also keeps a saved file's
+  download link alive long enough for Safari.
 - Fixed, server and web UI: changing or removing a sign-in provider
   whose client secret was pasted no longer deletes that secret before
   the change is saved, so a refused change keeps the provider working.
   The new `admin.ssoForgetUnusedClientSecret` deletes the secret left
-  after the change, only if no provider reads it by then.
+  after the change, only if no provider reads it by then. "Confirm it's
+  you" names the right action when an admin is demoted or a user
+  disabled.
+- Changed, `spoolframe-hls-bridge`: `Source::Snapshot` must now be
+  `Clone`, and `Source` has a new `segment_changed` method that has a
+  default; a `Source` whose snapshot is not `Clone` no longer builds.
+  New: `ServeLimits::loopback()` and `OnAcceptError::RetryTransient`.
+- Fixed, SDK: HLS segments in flight are no longer cut and fetched again
+  when only the link's verdict changes (an Auto re-plan to the same
+  plan), and a re-plan during a read is answered as gone instead of with
+  the new plan's segment.
+- Fixed, SDK (Apple, Android): the app's playback bridge keeps serving
+  when the app is briefly out of file descriptors, instead of stopping
+  or being replaced by a listener that cannot start.
+- Fixed, SDK: after the server moved a playback on without the reply
+  reaching the app (a lost seek reply, or a paired server's playback
+  moving), reads no longer fail in a loop with no data: the read learns
+  the new revision and is asked again once.
+- Fixed, server: a progress report no longer holds up the playback's
+  media reads while its position is saved (a slow Plex stalled
+  playback).
+- Fixed, server: an HLS seek at the moment the player switches quality
+  rung no longer leaves the other rung's segments and init playing.
+- Fixed, server: hardening of session creation.
+- Fixed, server: the OTLP export no longer sends a batch several times
+  to a collector that answers with a web page, follows no redirects (so
+  API-key headers go only to the endpoint set), and shows credentials in
+  the endpoint as `***` in logs, errors, `config show` and the
+  monitoring page. New in `spoolframe-telemetry`: `redacted_endpoint`
+  and `Config::endpoint_redacted`.
+- Fixed, server: the artwork and previews caches' disk size counts the
+  files they hold (it showed about 8 KiB), one crafted video can no
+  longer make a preview set take gigabytes of memory, and a download
+  prepared while another download of the same file is cancelled is
+  made, not left waiting.
 - Added, server: iroh's own counters for the server's endpoint
   (connections, direct and relayed paths, relay connections, bytes by
   transport) go to the OTLP collector with the

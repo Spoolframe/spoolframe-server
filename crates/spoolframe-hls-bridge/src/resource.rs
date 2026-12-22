@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use crate::bridge::{BridgeOptions, Kind, MenuEntry, Stream};
-use crate::source::{ManifestKind, Source};
+use crate::source::{Encode, ManifestKind, Source};
 use crate::Error;
 
 /// The most one SDK read asks for: a few MB keeps the first bytes coming
@@ -269,7 +269,7 @@ pub(crate) async fn segment<S: Source>(stream: &Stream<S>, variant: u32, n: u32)
         return Err(Error::Other("not an HLS playback".into()));
     };
     let mut current = *epoch.lock().expect("never poisoned");
-    let mut identity = stream.playback.changes();
+    let mut identity = Encode::of(&stream.playback);
     let mut body = Vec::new();
     let mut waits = 0;
     let mut restarts = 0;
@@ -279,16 +279,21 @@ pub(crate) async fn segment<S: Source>(stream: &Stream<S>, variant: u32, n: u32)
         if started.elapsed() > SEGMENT_DEADLINE {
             return Err(Error::Other(format!("segment {n} took too long")));
         }
-        if identity.has_changed().unwrap_or(true) {
+        if identity.changed(&stream.playback) {
             body.clear();
-            identity = stream.playback.changes();
+            identity = Encode::of(&stream.playback);
+        }
+        // A read again after a change reads the playback as it is now:
+        // past a new plan that is another token's to serve, not this one's.
+        if stream.playback.replanned() {
+            return Err(Error::Replanned);
         }
         let deadline = tokio::time::Instant::from_std(started + SEGMENT_DEADLINE);
         let read = tokio::time::timeout_at(deadline, stream.playback.read_segment(variant, n, body.len() as u64, READ))
             .await.map_err(|_| Error::Other(format!("segment {n} took too long")))?;
-        if identity.has_changed().unwrap_or(true) {
+        if identity.changed(&stream.playback) {
             body.clear();
-            identity = stream.playback.changes();
+            identity = Encode::of(&stream.playback);
             continue;
         }
         match read {

@@ -40,6 +40,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 
+# Which failed accepts pass on their own (EMFILE, ENFILE, ENOBUFS, ENOMEM).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 # The SDK reader tests' playback backend (bridge_tests.rs).
 async-trait = { workspace = true }
